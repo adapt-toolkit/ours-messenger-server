@@ -254,6 +254,23 @@ try {
     console.log('feed is chronological per scope; open questions stay unseen; eligible listing; seen reads notification; request_key replays');
   }
 
+  // --- statuses seen before seeing read their notification: one resolve each, by event ID, once ---
+  {
+    const { store, outbox } = await setup();
+    const { status: old } = store.publish({ cid: AGENT, name: 'Agent B' }, { kind: 'alert', title: 'Old', body: 'b' }, 'W-OLD');
+    const { status: q } = store.publish({ cid: AGENT, name: 'Agent B' }, { kind: 'question', title: 'Q', body: 'b', interaction: { mode: 'text' } }, 'W-Q');
+    // As a Messenger before this change stored it: seen, no pending events, no link.
+    store['write']({ ...store.get(old.status_id), seen_revision: 1, notification_events: undefined });
+    store['write']({ ...store.get(q.status_id), notification_events: undefined });
+    assert.equal(store.resolveSeenNotifications(), 1);
+    const resolves = () => [...(store.get(old.status_id).notification_events ?? []).filter(e => e.op === 'resolve').map(e => e.eventId),
+      ...outbox['entries'].filter(e => e.operation === 'resolve').map(e => e.value.eventId)];
+    assert.deepEqual(resolves(), [`status:${old.status_id}:1`]);
+    assert.equal(store.get(q.status_id).notification_events, undefined, 'a question is resolved only by its answer');
+    assert.equal(store.resolveSeenNotifications(), 0, 'idempotent');
+    console.log('statuses seen before the link resolve their notification once, by event ID');
+  }
+
   // --- outbox: status sends then resolves over HTTP; a 404 resolve is done; contact pushes untouched ---
   {
     const { outbox } = await setup();

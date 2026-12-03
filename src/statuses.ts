@@ -85,6 +85,8 @@ export interface StatusRecord {
   request_wire_id: string;
   answer?: StatusAnswer;
   seen_revision?: number;
+  /** The seen revision whose notification rows were resolved (seen before that link existed: absent). */
+  seen_notified?: number;
   notification_events?: StatusNotificationEvent[];
   created_at: string;
   updated_at: string;
@@ -218,6 +220,10 @@ const sendEvent = (status: StatusRecord): StatusNotificationEvent =>
 /** Ending an unanswered open question resolves its pending notification. */
 const resolveEvents = (status: StatusRecord): StatusNotificationEvent[] =>
   status.kind === 'question' && status.state === 'active' && !status.answer ? [{ op: 'resolve', eventId: statusEventId(status) }] : [];
+/** Resolves for the rows of revisions seen since the last link (a revision that never pushed is "event not found"). */
+const seenResolves = (status: StatusRecord, revision: number): StatusNotificationEvent[] => status.kind === 'question' ? []
+  : Array.from({ length: Math.max(0, revision - (status.seen_notified ?? 0)) }, (_, index) =>
+    ({ op: 'resolve' as const, eventId: statusEventId({ status_id: status.status_id, revision: (status.seen_notified ?? 0) + index + 1 }) }));
 const withEvents = (status: StatusRecord, events: StatusNotificationEvent[]): StatusRecord =>
   events.length ? { ...status, notification_events: [...(status.notification_events ?? []), ...events] } : status;
 const content = (r: Pick<StatusRecord, 'kind' | 'title' | 'body' | 'attachments' | 'interaction' | 'supersedes'>) =>
@@ -472,12 +478,26 @@ export class MessengerStatusStore {
     if (awaiting || revision !== current.revision || (current.seen_revision ?? 0) >= revision) return current;
     // Seeing an update or alert reads its notification too (that status's own rows, by event ID), so the
     // Notifications screen and unread totals follow the feed. A question is resolved by its answer or end instead.
-    const seen = withEvents({ ...current, seen_revision: revision }, current.kind === 'question' ? []
-      : Array.from({ length: revision - (current.seen_revision ?? 0) }, (_, index) =>
-        ({ op: 'resolve' as const, eventId: statusEventId({ status_id: current.status_id, revision: (current.seen_revision ?? 0) + index + 1 }) })));
+    const seen = withEvents({ ...current, seen_revision: revision, seen_notified: revision }, seenResolves(current, revision));
     this.write(seen);
     this.changed();
     return seen;
+  }
+
+  /**
+   * Statuses seen before seeing read their notification keep an unread row: resolve each once by its own event ID.
+   * Idempotent; returns how many statuses it linked.
+   */
+  resolveSeenNotifications(): number {
+    let linked = 0;
+    for (const current of this.list()) {
+      const seen = current.seen_revision ?? 0;
+      if (current.kind === 'question' || seen <= (current.seen_notified ?? 0)) continue;
+      this.write(withEvents({ ...current, seen_notified: seen }, seenResolves(current, seen)));
+      linked++;
+    }
+    if (linked) this.changed();
+    return linked;
   }
 
   /** Remove handed-off notification events (after the outbox durably accepted them). */
@@ -538,7 +558,7 @@ export function feedItem(status: StatusRecord): FeedItem {
 
 /** The stored envelope plus the derived Owner state the cards render. */
 export function publicStatus(status: StatusRecord) {
-  const { version: _version, request_key: _key, seen_revision: _seen, notification_events: _events, ...visible } = status;
+  const { version: _version, request_key: _key, seen_revision: _seen, seen_notified: _notified, notification_events: _events, ...visible } = status;
   return { ...visible, seen: statusSeen(status), awaits_owner: statusAwaitsOwner(status) };
 }
 
