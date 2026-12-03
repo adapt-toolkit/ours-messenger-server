@@ -2,6 +2,7 @@ import type { OursClient } from '@ours.network/sdk';
 import { join } from 'node:path';
 import { NotificationOutbox, contactId, contactTarget, contactIdentity, type ProducerConfig } from './notification-outbox.js';
 import { projectPushEvent, type PushDeliveryOptions } from './push-delivery.js';
+import { isStatusCommandMessage } from './status-service.js';
 import type { PushAdmission, PushJob } from './push.js';
 
 /** Durable event producer even when the user has no registered push devices. */
@@ -19,6 +20,9 @@ export class MessengerNotificationProducer {
     this.outbox = new NotificationOutbox(join(stateDir, 'notification-outbox.json'), config, async (value, eventId) => {
       const record = value as { sender_id: string; wire_id: string; event: string; sender_name?: string };
       if(await knownContact(record.sender_id)===false)return;
+      // A status command is pushed as its status (status target), never a second time as a raw chat message.
+      if(record.event==='message_received' && client.getHistoryItem
+        && isStatusCommandMessage(await client.getHistoryItem({ wire_id: record.wire_id }) as { message_kind?: string; body?: string } | null))return;
       const event = await projectPushEvent(client, { contactId: record.sender_id, wireId: record.wire_id,
         kind: record.event === 'message_received' ? 'message' : 'file', senderName: record.sender_name } as PushJob);
       return { eventId, title: event.title.slice(0, 160), body: event.body.slice(0, 512) || 'New message',
@@ -50,7 +54,7 @@ export class MessengerNotificationProducer {
       const record = value as { sender_id?: unknown };
       if (typeof record?.sender_id === 'string' && contactIdentity(record.sender_id) === contactIdentity(cid)) return true;
       if (!payload) return false;
-      return contactIdentity(payload.target.contactId) === contactIdentity(cid);
+      return payload.target.kind === 'contact' && contactIdentity(payload.target.contactId) === contactIdentity(cid);
     });
     void this.outbox.drain();
   }

@@ -1,5 +1,7 @@
 import { producerConfig } from './notification-outbox.js';
 import { MessengerNotificationProducer } from './notification-producer.js';
+import { StatusService } from './status-service.js';
+import { MessengerStatusStore } from './statuses.js';
 import { normalizeBasePath, prefixDocument } from './base-path.js';
 // The HTTP host. It attaches to one shared ours daemon and owns only the public
 // REST/SSE server plus messenger-specific WebPush state.
@@ -355,6 +357,8 @@ export async function start(
   let watcher: WatcherHandle | undefined;
   let delivery: PushDeliveryQueue | undefined;
   let notificationOutbox: MessengerNotificationProducer | undefined;
+  let statusTimer: ReturnType<typeof setInterval> | undefined;
+  let notificationDeliveryWithStatuses: Pick<PushDeliveryQueue, 'admit'> | undefined;
   let events: MessengerEventBus | undefined;
   let http: Server | undefined;
   let startupProbe: StartupProbe | undefined;
@@ -374,6 +378,7 @@ export async function start(
       startupProbe = undefined;
       await watcher?.stop().catch((error) => reportFailure(log.warn, 'watcher stop', error));
       watcher = undefined;
+      clearInterval(statusTimer);
       await notificationOutbox?.close();
       await delivery?.stop().catch((error) => reportFailure(log.warn, 'push delivery stop', error));
       delivery = undefined;
@@ -415,8 +420,23 @@ export async function start(
     const notificationConfig = producerConfig();
     if (notificationConfig) notificationOutbox = new MessengerNotificationProducer(cfg.stateDir, notificationConfig, bound.cid, runtime.client, log.warn);
     const notificationDelivery = notificationOutbox ?? delivery;
+    // External agents' statuses: canonical here, pushed through the existing Notifications producer (status target).
+    let statuses: StatusService | undefined;
+    if (cfg.typedCommands !== false) {
+      statuses = new StatusService(new MessengerStatusStore(cfg.stateDir, bound.cid), runtime.client, notificationOutbox?.outbox, log.warn);
+      // A failure here (e.g. advertising the catalog) is reported, never fatal to the Messenger; ingest still runs.
+      await statuses.start().catch(error => reportFailure(log.warn, 'status service start', error));
+      const ingest = () => { void statuses!.ingest().catch(error => reportFailure(log.warn, 'status ingest', error)); };
+      // An arriving message prompts ingest; the slow timer only covers a missed prompt (nothing is consumed unread).
+      statusTimer = setInterval(ingest, 30_000); statusTimer.unref();
+      const base = notificationDelivery;
+      notificationDeliveryWithStatuses = { admit: (record, ...rest) => {
+        if (record.event === 'message_received') ingest();
+        return base.admit(record, ...rest);
+      } };
+    }
     watcher = startWatcher(runtime.client, cfg.identity, push, log, events, {
-      delivery: notificationDelivery,
+      delivery: notificationDeliveryWithStatuses ?? notificationDelivery,
       readPage: runtime.readNotificationPage,
     });
 
@@ -434,6 +454,7 @@ export async function start(
       events,
       identityCid: bound.cid,
       retireContactNotifications: notificationOutbox ? cid => notificationOutbox!.retireContact(cid) : undefined,
+      ...(statuses ? { statuses } : {}),
     };
 
     const moduleDir = dirname(fileURLToPath(import.meta.url));

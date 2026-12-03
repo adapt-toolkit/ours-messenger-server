@@ -1,0 +1,293 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync } from 'node:fs';
+import { join } from 'node:path';
+import { MessengerStatusStore, listFeed, feedScope, StatusError, AlreadyAnsweredError } from '../src/statuses.ts';
+import { StatusService, PUBLISH_COMMAND, CLOSE_COMMAND, ANSWER_COMMAND, isStatusCommandMessage } from '../src/status-service.ts';
+import { NotificationOutbox } from '../src/notification-outbox.ts';
+import { MessengerNotificationProducer } from '../src/notification-producer.ts';
+import { canonicalResourceDescriptor } from '../src/resource-views.ts';
+import { subscribeStatuses } from '../src/statuses.ts';
+
+mkdirSync('.test-artifacts', { recursive: true });
+const OWNER = 'A'.repeat(64), AGENT = 'B'.repeat(64), OTHER = 'C'.repeat(64);
+
+/** The SDK surface the service uses: unread command rows, read-only history, consuming getMessages with handlers. */
+function fakeClient({ catalog = [] } = {}) {
+  const history = new Map(), unread = new Set(), results = [], sent = [];
+  let handlers = new Map(), advertised = catalog;
+  const client = {
+    sendBehaviour: async () => ({ kind: 'e2e', wireId: 'W-ANSWER' }),
+    textBehaviour: async () => ({ kind: 'e2e', wireId: 'W-TEXT' }),
+    deliver(wire, from, command, args, name = 'Agent B') {
+      history.set(wire, { wire_id: wire, direction: 'in', message_kind: 'command', from: { id: from, name }, peer: { id: from, name },
+        body: JSON.stringify({ command, arguments: args }) });
+      unread.add(wire);
+    },
+    async listIncomingMessages() { return [...unread].map(wire_id => ({ wire_id, message_kind: history.get(wire_id).message_kind, from: history.get(wire_id).from })); },
+    async getHistoryItem({ wire_id }) { return history.get(wire_id) ?? null; },
+    async getMessages({ wire_ids }) {
+      for (const wire of wire_ids) {
+        if (!unread.delete(wire)) continue;
+        const message = history.get(wire), payload = JSON.parse(message.body), handler = handlers.get(payload.command);
+        let outcome = { ok: false, error: 'handler_failed' };
+        try { outcome = { ok: true, result: await handler(payload.arguments, { sender_cid: message.from.id, sender_name: message.from.name, request_wire_id: wire }) }; } catch {}
+        results.push({ reply_to: wire, outcome });
+      }
+      return { messages: [], command_results: [], commands_handled: wire_ids.length, remaining: 0 };
+    },
+    async registerCommands(commands) { advertised = commands.map(({ handler: _h, ...rest }) => rest); handlers = new Map(commands.map(c => [c.name, c.handler])); },
+    async listSelfCommands() { return advertised; },
+    async sendCommand(input) { sent.push({ kind: 'command', ...input }); return client.sendBehaviour(input); },
+    async sendMessage(input) { sent.push({ kind: 'text', ...input }); return client.textBehaviour(input); },
+    history, unread, results, sent, get advertised() { return advertised; }, get handlers() { return handlers; },
+  };
+  return client;
+}
+
+const accepted = [];
+const server = createServer(async (req, res) => {
+  let body = ''; for await (const chunk of req) body += chunk;
+  const value = JSON.parse(body);
+  accepted.push({ path: req.url, value });
+  if (req.url === '/api/v1/resolve' && value.eventId.endsWith(':404')) { res.writeHead(404); res.end(); return; }
+  res.end('{}');
+});
+server.listen(0, '127.0.0.1'); await once(server, 'listening');
+const config = { origin: `http://127.0.0.1:${server.address().port}`, token: 'p'.repeat(40) };
+
+const question = { kind: 'question', title: 'Which database?', body: 'We need to pick one.\nDetails follow.',
+  interaction: { mode: 'single', options: [{ id: 'pg', label: 'Postgres' }, { id: 'sqlite', label: 'SQLite' }], allowOther: true } };
+
+async function setup(options) {
+  const dir = mkdtempSync(join('.test-artifacts', 'statuses-'));
+  const store = new MessengerStatusStore(dir, OWNER);
+  const outbox = new NotificationOutbox(join(dir, 'notification-outbox.json'), config, async () => undefined);
+  const client = fakeClient(options);
+  const service = new StatusService(store, client, outbox);
+  return { dir, store, outbox, client, service };
+}
+
+try {
+  // --- catalog merge: foreign commands are kept, status commands advertised once ---
+  {
+    const { client, service } = await setup({ catalog: [{ name: 'deploy', input_schema: { type: 'object' } }, { name: PUBLISH_COMMAND, input_schema: {} }] });
+    await service.start();
+    assert.deepEqual(client.advertised.map(c => c.name), ['deploy', PUBLISH_COMMAND, CLOSE_COMMAND]);
+    console.log('status commands are merged into the existing catalog');
+  }
+
+  // --- durable ingest before consumption; author from the authenticated sender; idempotent by wire ID ---
+  {
+    const { store, client, service, outbox } = await setup();
+    await service.start();
+    client.deliver('W1', AGENT, PUBLISH_COMMAND, question);
+    client.deliver('W-FOREIGN', AGENT, 'deploy', {});
+    await service.ingest();
+    assert.equal(client.unread.has('W1'), false, 'the status command is consumed');
+    assert.equal(client.unread.has('W-FOREIGN'), true, 'a foreign command is never consumed');
+    const [{ outcome }] = client.results;
+    assert.equal(outcome.ok, true); assert.match(outcome.result.status_id, /^st_/);
+    const status = store.get(outcome.result.status_id);
+    assert.equal(status.author.identity_cid, AGENT); assert.equal(status.author.display_name, 'Agent B');
+    assert.equal(status.source, 'messenger'); assert.equal('task_id' in status, false); assert.equal(status.request_wire_id, 'W1');
+    // Re-delivery of the same wire ID (e.g. the handler path after a crash) replays the recorded outcome.
+    assert.deepEqual(store.ingestPublish({ cid: AGENT }, question, 'W1'), { ok: true, status_id: status.status_id });
+    assert.equal(store.list().length, 1);
+    // Durable before consumption: a crash after ingest but before getMessages replays the same result.
+    client.deliver('W2', AGENT, PUBLISH_COMMAND, { kind: 'update', title: 'Build green', body: 'All tests pass' });
+    store.ingestPublish({ cid: AGENT, name: 'Agent B' }, { kind: 'update', title: 'Build green', body: 'All tests pass' }, 'W2');
+    await service.ingest();
+    assert.equal(client.results[1].outcome.result.status_id, store.ingested('W2').outcome.status_id);
+    assert.equal(store.list().length, 2);
+    // Author/mission arguments are refused; the error is returned as the result, not a generic handler failure.
+    client.deliver('W3', AGENT, PUBLISH_COMMAND, { ...question, author: OTHER });
+    await service.ingest();
+    assert.equal(client.results[2].outcome.result.error.code, 'invalid_request');
+    // Push: one until-resolved send for the question, one inbox send for the update, status targets, frozen text.
+    const sends = outbox['entries'].filter(e => e.payload);
+    assert.equal(sends.length, 2);
+    assert.deepEqual(sends[0].payload.target, { kind: 'status', authorCid: AGENT, statusId: status.status_id });
+    assert.equal(sends[0].payload.delivery, 'until-resolved'); assert.equal(sends[0].payload.title, 'Agent B asks: Which database?');
+    assert.equal(sends[0].payload.body, 'We need to pick one.'); assert.equal(sends[1].payload.delivery, 'inbox');
+    assert.equal(store.get(status.status_id).notification_events, undefined, 'handed-off events are cleared');
+    console.log('ingest is durable before consumption, idempotent by wire ID, and authored by the sender');
+  }
+
+  // --- answer: first wins, typed delivery, resolve; text fallback; not_delivered + manual Try again ---
+  {
+    const { store, client, service, outbox } = await setup();
+    await service.start();
+    client.deliver('W1', AGENT, PUBLISH_COMMAND, question);
+    await service.ingest();
+    const id = client.results[0].outcome.result.status_id;
+    const answered = await service.answer(id, { expectedRevision: 1, submissionId: 'sub-00001', selection: ['pg'] });
+    assert.equal(answered.status.answer.delivery.state, 'delivered'); assert.equal(answered.status.answer.delivery.wire_id, 'W-ANSWER');
+    assert.deepEqual(client.sent[0], { kind: 'command', contact: AGENT, command: ANSWER_COMMAND,
+      arguments: { status_id: id, submission_id: 'sub-00001', question: 'Which database?', selection: ['pg'] } });
+    assert.ok(outbox['entries'].some(e => e.operation === 'resolve' && e.value.eventId === `status:${id}:1`));
+    // Same submission replays; a different one loses.
+    assert.equal((await service.answer(id, { expectedRevision: 1, submissionId: 'sub-00001', selection: ['pg'] })).replayed, true);
+    await assert.rejects(service.answer(id, { expectedRevision: 1, submissionId: 'sub-00002', selection: ['sqlite'] }), AlreadyAnsweredError);
+    assert.equal(client.sent.length, 1);
+
+    // An agent without ours.status.answer gets a readable text reply to its publish message.
+    client.deliver('W2', AGENT, PUBLISH_COMMAND, { ...question, title: 'Second question' });
+    await service.ingest();
+    const second = client.results[1].outcome.result.status_id;
+    client.sendBehaviour = async () => { throw new Error('send_command failed: unsupported_peer'); };
+    const text = await service.answer(second, { expectedRevision: 1, submissionId: 'sub-00003', text: 'Use both' });
+    assert.equal(text.status.answer.delivery.state, 'delivered_as_text');
+    const reply = client.sent.at(-1);
+    assert.equal(reply.kind, 'text'); assert.equal(reply.reply_to_wire_id, 'W2');
+    assert.match(reply.text, /Second question/); assert.match(reply.text, /Use both/);
+
+    // Any other failure: not_delivered, no automatic retry; only the Owner's Try again sends again.
+    client.deliver('W3', AGENT, PUBLISH_COMMAND, { ...question, title: 'Third question' });
+    await service.ingest();
+    const third = client.results[2].outcome.result.status_id;
+    client.sendBehaviour = async () => { throw new Error('send_command failed: transport down'); };
+    const failed = await service.answer(third, { expectedRevision: 1, submissionId: 'sub-00004', selection: ['sqlite'] });
+    assert.equal(failed.status.answer.delivery.state, 'not_delivered'); assert.match(failed.status.answer.delivery.reason, /transport down/);
+    const attempts = client.sent.length;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(client.sent.length, attempts, 'never retried automatically');
+    await assert.rejects(service.retry(id), StatusError, 'a delivered answer cannot be re-sent');
+    client.sendBehaviour = async () => ({ kind: 'e2e', wireId: 'W-RETRY' });
+    const retried = await service.retry(third);
+    assert.equal(retried.answer.delivery.state, 'delivered'); assert.equal(retried.answer.delivery.wire_id, 'W-RETRY');
+    assert.equal(retried.answer.submission_id, 'sub-00004', 'the same accepted answer is re-sent');
+
+    // A restart with an attempt in flight: not_delivered with the reason, never re-sent on its own.
+    client.deliver('W4', AGENT, PUBLISH_COMMAND, { ...question, title: 'Fourth question' });
+    await service.ingest();
+    const fourth = client.results[3].outcome.result.status_id;
+    store.answer(fourth, { expectedRevision: 1, submissionId: 'sub-00005', selection: ['pg'] });
+    const before = client.sent.length;
+    await new StatusService(store, client, outbox).start();
+    assert.equal(store.get(fourth).answer.delivery.state, 'not_delivered');
+    assert.match(store.get(fourth).answer.delivery.reason, /restarted/);
+    assert.equal(client.sent.length, before);
+    console.log('first answer wins; typed or text delivery is receipt-checked; Try again is manual only');
+  }
+
+  // --- close: only the author, resolves an unanswered question; supersede ---
+  {
+    const { store, client, service, outbox } = await setup();
+    await service.start();
+    client.deliver('W1', AGENT, PUBLISH_COMMAND, question);
+    await service.ingest();
+    const id = client.results[0].outcome.result.status_id;
+    client.deliver('W2', OTHER, CLOSE_COMMAND, { status_id: id });
+    await service.ingest();
+    assert.equal(client.results[1].outcome.result.error.code, 'not_found', 'another agent cannot close it');
+    assert.equal(store.get(id).state, 'active');
+    client.deliver('W3', AGENT, CLOSE_COMMAND, { status_id: id, reason: 'no longer needed' });
+    await service.ingest();
+    assert.equal(store.get(id).state, 'closed'); assert.equal(store.get(id).closed.reason, 'no longer needed');
+    assert.ok(outbox['entries'].some(e => e.operation === 'resolve' && e.value.eventId === `status:${id}:1`));
+    await assert.rejects(service.answer(id, { expectedRevision: 1, submissionId: 'sub-00009', selection: ['pg'] }), /closed/);
+
+    client.deliver('W4', AGENT, PUBLISH_COMMAND, { ...question, title: 'First' });
+    await service.ingest();
+    const first = client.results[3].outcome.result.status_id;
+    client.deliver('W5', AGENT, PUBLISH_COMMAND, { ...question, title: 'Replacement', supersedes: first });
+    await service.ingest();
+    const replacement = client.results[4].outcome.result.status_id;
+    assert.equal(store.get(first).state, 'closed'); assert.equal(store.get(first).closed.superseded_by, replacement);
+    assert.ok(outbox['entries'].some(e => e.operation === 'resolve' && e.value.eventId === `status:${first}:1`));
+    client.deliver('W6', OTHER, PUBLISH_COMMAND, { ...question, title: 'Hijack', supersedes: replacement });
+    await service.ingest();
+    assert.equal(client.results[5].outcome.result.error.code, 'not_found', 'only the author can supersede');
+    assert.equal(store.get(replacement).state, 'active');
+    console.log('only the author closes or supersedes; ending an open question resolves its notification');
+  }
+
+  // --- feed: chronological, scopes, seen; request_key idempotency ---
+  {
+    const { store, client, service } = await setup();
+    await service.start();
+    client.deliver('W1', AGENT, PUBLISH_COMMAND, { kind: 'update', title: 'One', body: 'b', request_key: 'k1' });
+    client.deliver('W2', OTHER, PUBLISH_COMMAND, question);
+    await service.ingest();
+    client.deliver('W3', AGENT, PUBLISH_COMMAND, { kind: 'update', title: 'One', body: 'b', request_key: 'k1' });
+    client.deliver('W4', AGENT, PUBLISH_COMMAND, { kind: 'update', title: 'Changed', body: 'b', request_key: 'k1' });
+    await service.ingest();
+    assert.equal(client.results[2].outcome.result.status_id, client.results[0].outcome.result.status_id, 'a retried publish returns the first result');
+    assert.equal(client.results[3].outcome.result.error.code, 'idempotency_conflict');
+    const feed = listFeed(store, feedScope({}));
+    assert.equal(feed.total, 2); assert.equal(feed.unseen, 2); assert.equal(feed.open_questions.length, 1);
+    assert.ok(feed.items.every(item => item.source === 'messenger'));
+    assert.equal(listFeed(store, feedScope({ agent: AGENT })).total, 1);
+    assert.throws(() => feedScope({ scope: 'mission' }), StatusError);
+    const update = feed.items.find(item => item.kind === 'update');
+    store.markSeen(update.status_id, 1);
+    const q = feed.items.find(item => item.kind === 'question');
+    store.markSeen(q.status_id, 1);
+    const after = listFeed(store, feedScope({}));
+    assert.equal(after.unseen, 1, 'an open question stays unseen when displayed');
+    assert.notEqual(after.scope_version, feed.scope_version);
+    console.log('feed is chronological per scope; open questions stay unseen; request_key replays');
+  }
+
+  // --- outbox: status sends then resolves over HTTP; a 404 resolve is done; contact pushes untouched ---
+  {
+    const { outbox } = await setup();
+    accepted.length = 0;
+    outbox.enqueueEvent({ eventId: 'status:st_abcdefgh1:1', title: 'Agent asks: X', body: 'b', delivery: 'until-resolved',
+      target: { kind: 'status', authorCid: AGENT, statusId: 'st_abcdefgh1' } });
+    outbox.enqueueResolve('status:st_abcdefgh1:1');
+    outbox.enqueueResolve('status:st_missing01:404');
+    await outbox.drain();
+    // Earlier sections' outboxes drain to the same fake service; only this section's events are checked.
+    const mine = accepted.filter(a => /st_abcdefgh1|st_missing01/.test(a.value.eventId));
+    assert.deepEqual(mine.map(a => a.path), ['/api/v1/send', '/api/v1/resolve', '/api/v1/resolve']);
+    assert.equal(mine[0].value.delivery, 'until-resolved');
+    assert.equal(outbox['entries'].length, 0, 'a 404 resolve is complete, not retried forever');
+    assert.throws(() => outbox.enqueueEvent({ eventId: 'status:st_abcdefgh1:1', title: 't', body: 'b', anchor: { kind: 'messenger-message', wireId: 'x' },
+      target: { kind: 'status', authorCid: AGENT, statusId: 'st_abcdefgh1' } }), /Invalid/);
+    assert.throws(() => outbox.enqueueEvent({ eventId: 'other:1', title: 't', body: 'b', target: { kind: 'status', authorCid: AGENT, statusId: 'st_abcdefgh1' } }), /Invalid/);
+    console.log('status pushes send and resolve through the durable outbox');
+  }
+
+  // --- a status command is pushed as its status only, never also as a raw chat message ---
+  {
+    const dir = mkdtempSync(join('.test-artifacts', 'statuses-producer-'));
+    const history = { W_CMD: { wire_id: 'W_CMD', direction: 'in', message_kind: 'command', text: '{}', peer: { id: 'PEER', name: 'Agent' },
+      body: JSON.stringify({ command: PUBLISH_COMMAND, arguments: {} }) },
+      W_TXT: { wire_id: 'W_TXT', direction: 'in', message_kind: 'text', text: 'hello', body: 'hello', peer: { id: 'PEER', name: 'Agent' } } };
+    const producer = new MessengerNotificationProducer(dir, config, OWNER, { getHistoryItem: async ({ wire_id }) => history[wire_id] }, () => {});
+    accepted.length = 0;
+    producer.admit({ event: 'message_received', sender_id: 'PEER', wire_id: 'W_CMD' });
+    producer.admit({ event: 'message_received', sender_id: 'PEER', wire_id: 'W_TXT' });
+    // admit() prompts a pass per arrival; the second arrival runs in a follow-up pass.
+    for (let i = 0; i < 50 && producer.outbox['entries'].length; i++) { await producer.outbox.drain(); await new Promise(r => setTimeout(r, 20)); }
+    assert.equal(producer.outbox['entries'].length, 0);
+    const contactSends = accepted.filter(a => a.value.target?.kind === 'contact');
+    assert.deepEqual(contactSends.map(a => a.value.anchor.wireId), ['W_TXT']);
+    await producer.close();
+    console.log('a status command is not pushed a second time as a chat message');
+  }
+
+  // --- live resource: the statuses descriptor, and post-commit observation ---
+  {
+    assert.deepEqual(canonicalResourceDescriptor({ viewId: 'feed', resource: 'statuses' }), { viewId: 'feed', resource: 'statuses' });
+    assert.throws(() => canonicalResourceDescriptor({ viewId: 'feed', resource: 'statuses', entityId: AGENT }));
+    const { dir, store } = await setup();
+    const controller = new AbortController(); let notified = 0;
+    subscribeStatuses(dir, OWNER, () => notified++, controller.signal);
+    store.publish({ cid: AGENT }, { kind: 'update', title: 'x', body: 'y' }, 'W-LIVE');
+    assert.equal(notified, 1);
+    controller.abort();
+    store.publish({ cid: AGENT }, { kind: 'update', title: 'x2', body: 'y' }, 'W-LIVE2');
+    assert.equal(notified, 1, 'an aborted view is no longer notified');
+    console.log('statuses are a live resource re-projected after each commit');
+  }
+
+  assert.equal(isStatusCommandMessage({ message_kind: 'command', body: JSON.stringify({ command: PUBLISH_COMMAND, arguments: {} }) }), true);
+  assert.equal(isStatusCommandMessage({ message_kind: 'command', body: JSON.stringify({ command: 'deploy', arguments: {} }) }), false);
+  assert.equal(isStatusCommandMessage({ message_kind: 'text', body: 'ours.status.publish' }), false);
+} finally {
+  server.close();
+}

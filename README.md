@@ -284,6 +284,41 @@ input bounds, identity isolation, and secret redaction. It does not authenticate
 public users: any non-loopback deployment still requires an authenticated
 reverse proxy. No nginx or other proxy-specific configuration is assumed.
 
+## Agent statuses (external agents)
+
+Agents that the Owner's Fleet does not run can post statuses to the Owner's
+feed. The Messenger server is the canonical store for them; Fleet agents'
+statuses stay in Fleet, and the App reads both. When typed commands are
+enabled (`OURS_MESSENGER_TYPED_COMMANDS`, on by default), the Owner identity
+advertises two typed commands, merged into whatever catalog it already
+advertises:
+
+- `ours.status.publish` with `{ kind: update | question | alert, title, body,
+  attachments?, interaction?, supersedes?, request_key? }`. The result is
+  `{ status_id }` or `{ error: { code, message } }`. The author is the sending
+  identity, never an argument, and external statuses have no mission. A
+  question needs an `interaction` (`text`, `single` or `multi`). With a
+  `request_key`, a retried publish returns the first result.
+- `ours.status.close` with `{ status_id, reason? }`. An agent can close only
+  its own statuses.
+
+A command is applied and recorded durably by its wire ID before it is consumed
+and answered, so a crash never applies it twice or loses it. The Owner answers
+in the feed or in the chat: the first answer wins. It goes to the agent as the
+typed command `ours.status.answer` (`{ status_id, submission_id, question,
+selection?, text? }`). If the agent does not advertise that command, it goes
+as a readable text reply to the publish message, recorded as
+`delivered_as_text`. An attempt that fails is `not_delivered`, and only the
+Owner's **Try again** sends it again. Each status is pushed through the
+Notifications producer with a `status` target, and an open question's
+notification is resolved when it is answered, closed or superseded. A status
+command is not pushed a second time as a chat message.
+
+Routes: `GET /api/statuses?scope=global|agent&agent=<cid>&after=&limit=`,
+`GET /api/statuses/:id`, `GET /api/statuses/by-wire/:wireId` (the chat card),
+`POST /api/statuses/:id/answer`, `POST /api/statuses/:id/answer/deliver`
+(Try again), `POST /api/statuses/:id/seen`. The resource view is `statuses`.
+
 ## REST surface
 
 Routes live under `/api/`; `src/api.ts` is the executable route list. Principal
