@@ -2,8 +2,15 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, re
 import { dirname } from 'node:path';
 
 export type ContactTarget = { kind: 'contact'; contactId: string };
-export interface NotificationInput { eventId: string; title: string; body: string; target: ContactTarget; anchor?: { kind: 'messenger-message'; wireId: string }; }
-interface Entry { id: string; value: unknown; payload?: NotificationInput; operation?: 'delete-target'; targetVersion?: 1; }
+/** An agent status (the Notifications service's `status` target): its event is `status:<statusId>:<revision>`. */
+export type StatusTarget = { kind: 'status'; authorCid: string; statusId: string };
+export interface NotificationInput {
+  eventId: string; title: string; body: string; target: ContactTarget | StatusTarget;
+  anchor?: { kind: 'messenger-message'; wireId: string };
+  /** `until-resolved` keeps a pending question's notification until it is resolved (status targets only). */
+  delivery?: 'inbox' | 'until-resolved';
+}
+interface Entry { id: string; value: unknown; payload?: NotificationInput; operation?: 'delete-target' | 'resolve'; targetVersion?: 1; }
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const closed = (value: Record<string, unknown>, keys: string[]) => Object.keys(value).every(key => keys.includes(key));
 const text = (value: unknown, max: number): value is string => typeof value === 'string' && !!value.trim() && value.length <= max;
@@ -12,20 +19,34 @@ export const contactIdentity = (id: string): string => /^[a-f0-9]{64}$/i.test(id
 export function contactTarget(value: unknown): value is ContactTarget {
   return object(value) && closed(value, ['kind', 'contactId']) && value.kind === 'contact' && contactId(value.contactId);
 }
+const STATUS_ID = /^[A-Za-z0-9_.:-]{1,512}$/;
+export function statusTarget(value: unknown): value is StatusTarget {
+  return object(value) && closed(value, ['kind', 'authorCid', 'statusId']) && value.kind === 'status'
+    && typeof value.authorCid === 'string' && /^[A-F0-9]{64}$/.test(value.authorCid)
+    && typeof value.statusId === 'string' && STATUS_ID.test(value.statusId);
+}
+const statusEvent = (value: Record<string, unknown>) => statusTarget(value.target) && typeof value.eventId === 'string'
+  && value.eventId.startsWith(`status:${value.target.statusId}:`) && /^[1-9][0-9]{0,15}$/.test(value.eventId.slice(`status:${value.target.statusId}:`.length));
 function notificationInput(value: unknown): value is NotificationInput {
-  if (!object(value) || !closed(value, ['eventId', 'title', 'body', 'target', 'anchor']) || !text(value.eventId, 512)
-    || !text(value.title, 160) || !text(value.body, 512) || !contactTarget(value.target)) return false;
+  if (!object(value) || !closed(value, ['eventId', 'title', 'body', 'target', 'anchor', 'delivery']) || !text(value.eventId, 512)
+    || !text(value.title, 160) || !text(value.body, 512)) return false;
+  if (statusTarget(value.target))
+    return statusEvent(value) && value.anchor === undefined
+      && (value.delivery === undefined || value.delivery === 'inbox' || value.delivery === 'until-resolved');
+  if (!contactTarget(value.target) || value.delivery !== undefined) return false;
   return value.anchor === undefined || (object(value.anchor) && closed(value.anchor, ['kind', 'wireId'])
     && value.anchor.kind === 'messenger-message' && text(value.anchor.wireId, 1024) && !/[\x00-\x1f\x7f]/.test(value.anchor.wireId));
 }
 const cleanup = (value: unknown): value is { target: ContactTarget } => object(value) && closed(value, ['target']) && contactTarget(value.target);
+const resolution = (value: unknown): value is { eventId: string } => object(value) && closed(value, ['eventId'])
+  && typeof value.eventId === 'string' && /^status:[A-Za-z0-9_.:-]{1,512}:[1-9][0-9]{0,15}$/.test(value.eventId);
 const has = (entry: object, key: string) => Object.hasOwn(entry, key);
 // An entry is sent only when it is an object with a string ID: as a typed contact cleanup, with a
 // frozen payload that is the closed typed contract or, with no payload field at all, carrying the
 // current version marker. Anything else, including null or scalar entries, is never read further,
 // projected, sent or changed.
 const supported = (entry: unknown): entry is Entry => object(entry) && typeof entry.id === 'string'
-  && (has(entry, 'operation') ? entry.operation === 'delete-target' && cleanup(entry.value)
+  && (has(entry, 'operation') ? (entry.operation === 'delete-target' && cleanup(entry.value)) || (entry.operation === 'resolve' && resolution(entry.value))
     : has(entry, 'payload') ? notificationInput(entry.payload)
     : entry.targetVersion === 1);
 const same = (id: string) => (entry: unknown) => supported(entry) && entry.id === id;
@@ -79,6 +100,26 @@ export class NotificationOutbox {
     this.persist([...this.entries, { id, value, targetVersion: 1 }], cursor);
     return true;
   }
+  /**
+   * A status event, fully projected when its change was committed (no later projection, so a crash replays the
+   * identical payload and the service's event dedupe applies). Returns false only at capacity.
+   */
+  enqueueEvent(payload: NotificationInput): boolean {
+    if (!notificationInput(payload) || !statusTarget(payload.target)) throw new Error('Invalid status notification');
+    if (this.entries.some(same(payload.eventId))) return true;
+    if (this.entries.filter(supported).length >= 2000) return false;
+    this.persist([...this.entries, { id: payload.eventId, value: { status: true }, payload }]);
+    return true;
+  }
+  /**
+   * End a pending status notification (answered, closed or superseded). Queued after its send, so the send is
+   * delivered first; never dropped by send capacity, and never cancels another queued job.
+   */
+  enqueueResolve(eventId: string): void {
+    if (!resolution({ eventId })) throw new Error('Invalid status event');
+    const id = `resolve:${eventId}`;
+    if (!this.entries.some(same(id))) this.persist([...this.entries, { id, value: { eventId }, operation: 'resolve' }]);
+  }
   retireTarget(target: ContactTarget, matches: (value: unknown, payload?: NotificationInput) => boolean): void {
     if (!contactTarget(target)) throw new Error('Invalid notification target');
     const id = `delete-target:${contactIdentity(target.contactId)}`;
@@ -118,22 +159,24 @@ export class NotificationOutbox {
           if (retire === undefined) continue;
           if (!retire) { attempts++; this.persist(this.entries.filter(current => !same(entry.id)(current))); continue; }
         }
-        const value = entry.operation === 'delete-target'
+        const value = entry.operation
           ? entry.value : entry.payload ?? await this.project(entry.value, entry.id);
         if (!this.entries.some(same(entry.id))) continue;
         if (value === undefined) { this.persist(this.entries.filter(current => !same(entry.id)(current))); continue; }
-        if (entry.operation ? !cleanup(value) : !notificationInput(value)) continue;
+        if (entry.operation === 'delete-target' ? !cleanup(value) : entry.operation === 'resolve' ? !resolution(value) : !notificationInput(value)) continue;
         attempts++;
         // Freeze the canonical projection before any network attempt. A crash
         // after service acceptance must replay the identical dedupe payload.
         if (!entry.operation && !entry.payload) this.persist(this.entries.map(e => same(entry.id)(e) ? { ...e, payload: value as NotificationInput } : e));
-        const response = await fetch(this.config.origin + (entry.operation === 'delete-target' ? '/api/v1/delete-target' : '/api/v1/send'), {
+        const route = entry.operation === 'delete-target' ? '/api/v1/delete-target' : entry.operation === 'resolve' ? '/api/v1/resolve' : '/api/v1/send';
+        const response = await fetch(this.config.origin + route, {
           method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
           headers: { Authorization: `Bearer ${this.config.token}`, 'Content-Type': 'application/json' },
           body: JSON.stringify(value),
         });
         await response.body?.cancel();
-        if (!response.ok) throw new Error('notification service rejected event');
+        // An unknown event has nothing left to resolve (never sent, or already removed by its owner).
+        if (!response.ok && !(entry.operation === 'resolve' && response.status === 404)) throw new Error('notification service rejected event');
         this.persist(this.entries.filter(e => !same(entry.id)(e)));
       } catch { this.failed = true; this.warn('Notification producer delivery pending; retrying from durable outbox'); break; }
     }

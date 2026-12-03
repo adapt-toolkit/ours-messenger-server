@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { OursClient, IdentityResourcePosition } from '@ours.network/sdk';
 import { subscribeHumanProfile } from './workspace-profile.js';
+import { subscribeStatuses } from './statuses.js';
 import { startResourceObserver, type ResourceObserverHandle } from './watch.js';
 import { ACTIVITY_DEADLINE_MS, abortableProjection, canonicalResourceDescriptor, captureResourceProjection, messageProjectionDelta, type ResourceDescriptor, type MessageResourceSnapshot } from './resource-views.js';
 import type { ServerResponse } from 'node:http';
@@ -287,6 +288,12 @@ export class ResourceConnections {
       connection.localRevision++;
       for (const view of connection.views.values()) if (view.descriptor.resource === 'identity') this.#schedule(connection, view);
     }, controller.signal);
+    // External agents' statuses are local server state, not identity-resource state: a committed change re-projects them.
+    subscribeStatuses(this.deps.stateDir, this.deps.identityCid, () => {
+      if (!connection || controller.signal.aborted) return;
+      connection.localRevision++;
+      for (const view of connection.views.values()) if (view.descriptor.resource === 'statuses') this.#schedule(connection, view);
+    }, controller.signal);
     response.write(`event: resource-connection\ndata: ${JSON.stringify({ protocolVersion: 1, connectionId: id,
       producerGeneration: this.producerGeneration, identityCid: this.deps.identityCid, baselineRequired: true, continuity: 'reset' })}\n\n`);
     return { connectionId: id, close, closed };
@@ -403,7 +410,7 @@ export class ResourceConnections {
     const eligible = [...connection.views.values()].filter(view => this.#current(connection,view) && !view.failed
       && !view.running && !view.dirty && view.payload !== undefined && view.covered
       && view.covered.producerGeneration === source.producerGeneration && view.covered.position === source.position
-      && (view.descriptor.resource !== 'identity' || view.localRevision === connection.localRevision)
+      && ((view.descriptor.resource !== 'identity' && view.descriptor.resource !== 'statuses') || view.localRevision === connection.localRevision)
       && now-(view.qualifiedAt ?? 0)>=15_000);
     if (!eligible.length) return Promise.resolve();
     const views = eligible.map(view => ({protocolVersion:1 as const,producerGeneration:this.producerGeneration,

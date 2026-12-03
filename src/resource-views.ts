@@ -85,7 +85,7 @@ export function* resourceFrames(envelope: ResourceEnvelope): Generator<ResourceW
 
 export interface ResourceDescriptor {
   readonly viewId: string;
-  readonly resource: 'contacts' | 'identity' | 'messages' | 'files' | 'commands' | 'activity';
+  readonly resource: 'contacts' | 'identity' | 'messages' | 'files' | 'commands' | 'activity' | 'statuses';
   readonly entityId?: string;
   readonly addressing?: 'cid';
   readonly window?: { readonly limit: number; readonly retainedPages: number; readonly oldestSequence?: number };
@@ -97,7 +97,7 @@ export function canonicalResourceDescriptor(value: unknown): ResourceDescriptor 
   const row = value as Record<string, unknown>;
   if (Object.keys(row).some(key => !['viewId', 'resource', 'entityId', 'window', 'addressing'].includes(key))
       || typeof row.viewId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(row.viewId)
-      || !['contacts', 'identity', 'messages', 'files', 'commands', 'activity'].includes(String(row.resource))) return invalid();
+      || !['contacts', 'identity', 'messages', 'files', 'commands', 'activity', 'statuses'].includes(String(row.resource))) return invalid();
   const resource = row.resource as ResourceDescriptor['resource'];
   const scoped = ['messages', 'files', 'commands'].includes(resource);
   if (scoped ? typeof row.entityId !== 'string' || !row.entityId : row.entityId !== undefined) return invalid();

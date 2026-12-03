@@ -1,3 +1,5 @@
+import { StatusService } from './status-service.js';
+import { FEED_PAGE_MAX, StatusError, feedScope, listFeed, publicStatus } from './statuses.js';
 import { ResourceConnections, ResourceBindingError } from './resource-connections.js';
 import { canonicalResourceDescriptor, projectActivity, projectMessageWindow, RESOURCE_ASSEMBLY_BYTES, type ResourceDescriptor } from './resource-views.js';
 import { readHumanProfile, writeHumanProfile, workspaceProfile } from './workspace-profile.js';
@@ -64,6 +66,8 @@ export interface ApiDeps {
   readonly identityCid: string;
   readonly retireContactNotifications?: (cid: string) => void;
   readonly commandInvocations?: CommandInvocationStore;
+  /** External agents' statuses (typed `ours.status.*` commands); absent when typed commands are disabled. */
+  readonly statuses?: StatusService;
   /** Test seams; production uses the contract defaults. */
   readonly sseHeartbeatMs?: number;
   readonly sseQueueLimit?: number;
@@ -100,6 +104,18 @@ class HttpError extends Error {
 }
 
 const bad = (m: string) => new HttpError(400, m);
+
+function statusService(deps: ApiDeps): StatusService {
+  if (!deps.statuses) throw new HttpError(404, 'Agent statuses are unavailable (typed commands are disabled)');
+  return deps.statuses;
+}
+/** Status errors keep their stable code in the message so the App can reload on `stale_state`/`already_answered`. */
+function statusHttpError(error: unknown): unknown {
+  if (!(error instanceof StatusError)) return error;
+  const status = error.code === 'not_found' ? 404 : error.code === 'forbidden' ? 403
+    : error.code === 'conflict' || error.code === 'idempotency_conflict' ? 409 : error.code === 'limit_exceeded' ? 413 : 400;
+  return new HttpError(status, error.message);
+}
 
 /** A required string body field. Rejects empty and non-strings alike. */
 function str(body: Record<string, unknown>, key: string): string {
@@ -613,6 +629,7 @@ export async function projectResourceView(deps: ApiDeps, input: ResourceDescript
       descriptor.addressing === 'cid' ? canonicalPeer(descriptor.entityId!) : undefined);
     case 'commands': return projectCommandResource(client, deps, { contact: descriptor.entityId! });
     case 'activity': return projectActivity(client, signal, source);
+    case 'statuses': return listFeed(statusService(deps).store, { kind: 'global' }, { limit: FEED_PAGE_MAX });
     case 'messages': {
       const pin = descriptor.addressing === 'cid' ? canonicalPeer(descriptor.entityId!) : undefined;
       const peer = pin ? { cid: pin.cid, announcedName: '' } : await resolveContact(client, descriptor.entityId!);
@@ -694,6 +711,63 @@ const ROUTES: Record<string, Handler> = {
   },
 
   'GET /api/contacts/:contact/commands': async ({ client, deps, params }) => projectCommandResource(client, deps, params),
+
+  // ---- external agents' statuses (canonical here; Fleet agents' statuses stay in Fleet) -------------------------
+  'GET /api/statuses': async ({ deps, query }) => {
+    const extra = [...query.keys()].filter(key => !['scope', 'agent', 'after', 'limit'].includes(key) || query.getAll(key).length !== 1);
+    if (extra.length) throw bad(`unexpected query ${extra[0]}`);
+    try {
+      const after = query.get('after') ?? undefined, limit = query.get('limit');
+      return listFeed(statusService(deps).store, feedScope({ scope: query.get('scope') ?? undefined, agent: query.get('agent') ?? undefined }),
+        { ...(after === undefined ? {} : { after }), ...(limit === null ? {} : { limit: Number(limit) }) });
+    } catch (error) { throw statusHttpError(error); }
+  },
+  'GET /api/statuses/:statusId': async ({ deps, params }) => {
+    const status = statusService(deps).store.get(params.statusId!);
+    if (!status) throw new HttpError(404, 'status not found');
+    return { status: publicStatus(status) };
+  },
+  /** The chat ("session") card: the status a `ours.status.publish` message created, read from the store, never the raw JSON. */
+  'GET /api/statuses/by-wire/:wireId': async ({ deps, params }) => {
+    const service = statusService(deps);
+    const ingested = service.store.ingested(params.wireId!);
+    if (!ingested) throw new HttpError(404, 'no status for this message');
+    if (!ingested.outcome.ok) return { error: { code: ingested.outcome.code, message: ingested.outcome.message } };
+    const status = service.store.get(ingested.outcome.status_id);
+    if (!status) throw new HttpError(404, 'status not found');
+    return { status: publicStatus(status) };
+  },
+  'POST /api/statuses/:statusId/answer': async ({ deps, params, body }) => {
+    const allowed = ['expectedRevision', 'submissionId', 'selection', 'text', 'surface'];
+    const extra = Object.keys(body).filter(key => !allowed.includes(key));
+    if (extra.length) throw bad(`unexpected answer field ${extra[0]}`);
+    if (body.surface !== undefined && body.surface !== 'feed' && body.surface !== 'session') throw bad('surface must be feed or session');
+    if (body.selection !== undefined && (!Array.isArray(body.selection) || body.selection.some(id => typeof id !== 'string'))) throw bad('selection must be a list of option IDs');
+    if (body.text !== undefined && typeof body.text !== 'string') throw bad('text must be a string');
+    try {
+      const { status } = await statusService(deps).answer(params.statusId!, {
+        expectedRevision: body.expectedRevision as number, submissionId: body.submissionId as string,
+        ...(body.selection === undefined ? {} : { selection: body.selection as string[] }),
+        ...(body.text === undefined ? {} : { text: body.text as string }),
+        ...(body.surface === undefined ? {} : { surface: body.surface as 'feed' | 'session' }),
+      });
+      return { status: publicStatus(status) };
+    } catch (error) { throw statusHttpError(error); }
+  },
+  /** The Owner's manual Try again after `not_delivered`. */
+  'POST /api/statuses/:statusId/answer/deliver': async ({ deps, params }) => {
+    try { return { status: publicStatus(await statusService(deps).retry(params.statusId!)) }; }
+    catch (error) { throw statusHttpError(error); }
+  },
+  /** The Owner displayed this revision as the current feed card or its chat card came on screen. */
+  'POST /api/statuses/:statusId/seen': async ({ deps, params, body }) => {
+    if (Object.keys(body).some(key => key !== 'revision') || !Number.isSafeInteger(body.revision)) throw bad('expected { revision }');
+    try {
+      const store = statusService(deps).store;
+      if (!store.get(params.statusId!)) throw new HttpError(404, 'status not found');
+      return { status: publicStatus(store.markSeen(params.statusId!, body.revision as number)) };
+    } catch (error) { throw statusHttpError(error); }
+  },
 
   'POST /api/commands/send': async ({ client, deps, body }) => {
     if (deps.config.typedCommands === false) throw new HttpError(404, 'Typed commands are disabled');
@@ -1212,6 +1286,7 @@ export async function serveApi(req: IncomingMessage, res: ServerResponse, deps: 
         ? descriptor.resource === 'files' ? 'GET /api/peers/:cid/files' : 'GET /api/peers/:cid/page'
         : descriptor.resource === 'contacts' ? 'GET /api/contacts'
         : descriptor.resource === 'activity' ? 'GET /api/activity'
+        : descriptor.resource === 'statuses' ? 'GET /api/statuses'
         : descriptor.resource === 'identity' ? 'GET /api/identity'
           : descriptor.resource === 'commands' ? 'GET /api/contacts/:contact/commands'
             : descriptor.resource === 'files' ? 'GET /api/conversations/:contact/files' : 'GET /api/conversations/:contact/page';
