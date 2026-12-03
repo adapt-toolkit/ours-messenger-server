@@ -19,7 +19,7 @@ import type { CommandDefinition, JsonValue, OursClient, RegisteredCommand } from
 
 import type { NotificationOutbox } from './notification-outbox.js';
 import {
-  AlreadyAnsweredError, MessengerStatusStore, StatusError, type AnswerInput, type StatusRecord,
+  AlreadyAnsweredError, canonicalCid, MessengerStatusStore, STATUS_ATTACHMENTS_MAX, StatusError, type AnswerInput, type StatusAttachment, type StatusRecord,
 } from './statuses.js';
 
 export const PUBLISH_COMMAND = 'ours.status.publish';
@@ -38,7 +38,9 @@ export const STATUS_COMMAND_DEFINITIONS: readonly CommandDefinition[] = Object.f
     input_schema: { type: 'object', additionalProperties: false, required: ['kind', 'title', 'body'], properties: {
       kind: { type: 'string', enum: ['update', 'question', 'alert'] },
       title: { type: 'string' }, body: { type: 'string' },
-      attachments: { type: 'array', items: { type: 'object' } },
+      attachments: { type: 'array', maxItems: STATUS_ATTACHMENTS_MAX, items: { type: 'object', additionalProperties: false, required: ['id'], properties: {
+        id: { type: 'string', description: 'The wire_id of a file you already sent to this Owner' },
+        name: { type: 'string' }, media_type: { type: 'string' }, size: { type: 'integer' }, sha256: { type: 'string' } } } },
       interaction: { type: 'object', additionalProperties: false, required: ['mode'], properties: {
         mode: { type: 'string', enum: ['text', 'single', 'multi'] }, options: { type: 'array', items: option },
         allowOther: { type: 'boolean' }, placeholder: { type: 'string' } } },
@@ -53,7 +55,7 @@ export const STATUS_COMMAND_DEFINITIONS: readonly CommandDefinition[] = Object.f
 ] as CommandDefinition[]);
 
 type MessagingClient = Pick<OursClient, 'listIncomingMessages' | 'getHistoryItem' | 'getMessages' | 'registerCommands'
-  | 'listSelfCommands' | 'sendCommand' | 'sendMessage'>;
+  | 'listSelfCommands' | 'sendCommand' | 'sendMessage'> & Partial<Pick<OursClient, 'getFileInfo'>>;
 
 const outcomeJson = (outcome: ReturnType<MessengerStatusStore['ingestPublish']>): JsonValue =>
   outcome.ok ? { status_id: outcome.status_id } : { error: { code: outcome.code, message: outcome.message } };
@@ -111,12 +113,47 @@ export class StatusService {
     const refuse = () => { throw new Error('handled by another process'); };
     const commands: RegisteredCommand[] = [
       ...foreign.map(command => ({ ...command, handler: refuse })),
-      { ...STATUS_COMMAND_DEFINITIONS[0]!, handler: (args, ctx) =>
-        outcomeJson(this.store.ingestPublish({ cid: ctx.sender_cid, name: ctx.sender_name }, args, ctx.request_wire_id)) },
+      { ...STATUS_COMMAND_DEFINITIONS[0]!, handler: async (args, ctx) =>
+        outcomeJson(await this.ingestPublish({ cid: ctx.sender_cid, name: ctx.sender_name }, args, ctx.request_wire_id)) },
       { ...STATUS_COMMAND_DEFINITIONS[1]!, handler: (args, ctx) =>
         outcomeJson(this.store.ingestClose({ cid: ctx.sender_cid }, args, ctx.request_wire_id)) },
     ];
     await this.client.registerCommands(commands);
+  }
+
+  /**
+   * A publish whose attachments name files by wire ID. Each must be a file this Messenger RECEIVED from the same
+   * author; its metadata comes from the file history, and any metadata the agent supplied must match it. A status can
+   * therefore never present another contact's file, or the Owner's own, as the author's. An already ingested command
+   * keeps its recorded outcome: a refused publish stays refused, and the agent sends a new command after the file.
+   */
+  private async ingestPublish(author: { cid: string; name?: string }, args: unknown, wireId: string): Promise<ReturnType<MessengerStatusStore['ingestPublish']>> {
+    if (this.store.ingested(wireId)) return this.store.ingestPublish(author, args, wireId);
+    let resolved = args, refusal: StatusError | undefined;
+    try { resolved = await this.canonicalAttachments(author.cid, args); }
+    catch (error) { if (!(error instanceof StatusError)) throw error; refusal = error; }
+    return this.store.ingestPublish(author, resolved, wireId, new Date(), refusal);
+  }
+  private async canonicalAttachments(authorCid: string, args: unknown): Promise<unknown> {
+    if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
+    const raw = (args as Record<string, unknown>).attachments;
+    if (!Array.isArray(raw) || raw.length === 0 || raw.length > STATUS_ATTACHMENTS_MAX) return args; // validation reports these
+    const attachments: StatusAttachment[] = [];
+    for (const [index, item] of raw.entries()) {
+      const given = item && typeof item === 'object' && !Array.isArray(item) ? item as Record<string, unknown> : undefined;
+      if (typeof given?.id !== 'string') return args; // validation reports the shape
+      const file = this.client.getFileInfo ? await this.client.getFileInfo({ wire_id: given.id }) : null;
+      if (!file || file.direction !== 'in')
+        throw new StatusError('attachment_not_received', `attachments[${index}] is not a file received from you; send the file first, then publish`);
+      if (canonicalCid(file.from.id) !== canonicalCid(authorCid))
+        throw new StatusError('attachment_invalid', `attachments[${index}] was not sent by you`);
+      const canonical = { id: file.wire_id, name: file.filename, media_type: file.mime, size: file.size, sha256: file.sha256 };
+      for (const key of ['name', 'media_type', 'size', 'sha256'] as const)
+        if (given[key] !== undefined && given[key] !== canonical[key])
+          throw new StatusError('attachment_invalid', `attachments[${index}].${key} does not match the file you sent`);
+      attachments.push(canonical);
+    }
+    return { ...(args as Record<string, unknown>), attachments };
   }
 
   /** Ingest unread status commands; overlapping requests coalesce into one follow-up pass. */
@@ -136,7 +173,7 @@ export class StatusService {
       if (!message || message.direction !== 'in' || !isStatusCommandMessage(message)) continue;
       const { command, arguments: args } = JSON.parse(message.body) as { command: string; arguments: unknown };
       const author = { cid: message.from.id, name: message.from.name };
-      if (command === PUBLISH_COMMAND) this.store.ingestPublish(author, args, message.wire_id);
+      if (command === PUBLISH_COMMAND) await this.ingestPublish(author, args, message.wire_id);
       else this.store.ingestClose(author, args, message.wire_id);
       ours.push(message.wire_id);
     }

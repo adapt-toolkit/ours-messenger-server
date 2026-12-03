@@ -34,7 +34,8 @@ export const STATUS_KINDS: Readonly<Record<string, { answerable: boolean; push: 
   alert: { answerable: false, push: '<Agent> needs attention: <title>' },
 });
 
-export type StatusErrorCode = 'invalid_request' | 'limit_exceeded' | 'not_found' | 'forbidden' | 'conflict' | 'idempotency_conflict';
+export type StatusErrorCode = 'invalid_request' | 'limit_exceeded' | 'not_found' | 'forbidden' | 'conflict' | 'idempotency_conflict'
+  | 'attachment_invalid' | 'attachment_not_received';
 export class StatusError extends Error {
   constructor(readonly code: StatusErrorCode, message: string) { super(message); }
 }
@@ -302,11 +303,14 @@ export class MessengerStatusStore {
    * Ingest one `ours.status.publish` command, idempotently by its wire ID: the status and the ingest record are both
    * durable before the result is returned (and so before any command_result is sent).
    */
-  ingestPublish(author: { cid: string; name?: string }, args: unknown, wireId: string, now = new Date()): IngestRecord['outcome'] {
+  ingestPublish(author: { cid: string; name?: string }, args: unknown, wireId: string, now = new Date(), refusal?: StatusError): IngestRecord['outcome'] {
     const done = this.ingested(wireId);
     if (done) return done.outcome;
     let outcome: IngestRecord['outcome'];
-    try { outcome = { ok: true, status_id: this.publish(author, args, wireId, now).status.status_id }; }
+    try {
+      if (refusal) throw refusal;
+      outcome = { ok: true, status_id: this.publish(author, args, wireId, now).status.status_id };
+    }
     catch (error) {
       if (!(error instanceof StatusError)) throw error;
       outcome = { ok: false, code: error.code, message: error.message };

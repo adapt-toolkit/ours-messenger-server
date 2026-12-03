@@ -364,6 +364,60 @@ try {
     console.log('statuses are a live resource re-projected after each commit');
   }
 
+  // --- attachments: only files received from the same author; canonical metadata from the file history ---
+  {
+    const { store, client, service } = await setup();
+    const files = new Map();
+    const file = (wire, from, direction, filename = 'photo.jpg', mime = 'image/jpeg') =>
+      files.set(wire, { wire_id: wire, from: { id: from, name: 'x' }, direction, filename, mime, size: 1234, sha256: 'a'.repeat(64) });
+    client.getFileInfo = async ({ wire_id }) => files.get(wire_id) ?? null;
+    file('F-MINE', AGENT, 'in'); file('F-OTHER', OTHER, 'in'); file('F-OWNER', OWNER, 'out', 'owner.pdf', 'application/pdf');
+    await service.start();
+    const update = (attachments) => ({ kind: 'update', title: 'Look', body: '', attachments });
+    const outcome = (wire) => client.results.find(r => r.reply_to === wire).outcome.result;
+
+    // The agent names a file by wire ID only; the status records its canonical metadata.
+    client.deliver('A1', AGENT, PUBLISH_COMMAND, update([{ id: 'F-MINE' }]));
+    await service.ingest();
+    assert.deepEqual(store.get(outcome('A1').status_id).attachments,
+      [{ id: 'F-MINE', name: 'photo.jpg', media_type: 'image/jpeg', size: 1234, sha256: 'a'.repeat(64) }]);
+    // Matching supplied metadata is accepted; a mismatch is refused.
+    client.deliver('A2', AGENT, PUBLISH_COMMAND, update([{ id: 'F-MINE', name: 'photo.jpg', size: 1234 }]));
+    client.deliver('A3', AGENT, PUBLISH_COMMAND, update([{ id: 'F-MINE', name: 'renamed.jpg' }]));
+    client.deliver('A4', AGENT, PUBLISH_COMMAND, update([{ id: 'F-MINE', sha256: 'b'.repeat(64) }]));
+    await service.ingest();
+    assert.match(outcome('A2').status_id, /^st_/);
+    assert.equal(outcome('A3').error.code, 'attachment_invalid');
+    assert.equal(outcome('A4').error.code, 'attachment_invalid');
+    // Another contact's file, the Owner's own file and an unknown wire are never presented as the author's.
+    client.deliver('A5', AGENT, PUBLISH_COMMAND, update([{ id: 'F-OTHER' }]));
+    client.deliver('A6', AGENT, PUBLISH_COMMAND, update([{ id: 'F-OWNER' }]));
+    client.deliver('A7', AGENT, PUBLISH_COMMAND, update([{ id: 'F-LATER' }]));
+    await service.ingest();
+    assert.equal(outcome('A5').error.code, 'attachment_invalid');
+    assert.equal(outcome('A6').error.code, 'attachment_not_received');
+    assert.equal(outcome('A7').error.code, 'attachment_not_received');
+    const before = store.list().length;
+    // A refused command stays refused, also once the file arrives; a NEW command then publishes.
+    file('F-LATER', AGENT, 'in', 'late.md', 'text/markdown');
+    assert.deepEqual(store.ingestPublish({ cid: AGENT }, update([{ id: 'F-LATER' }]), 'A7'), store.ingested('A7').outcome);
+    assert.equal(store.ingested('A7').outcome.code, 'attachment_not_received');
+    client.deliver('A8', AGENT, PUBLISH_COMMAND, update([{ id: 'F-LATER' }]));
+    await service.ingest();
+    assert.equal(store.get(outcome('A8').status_id).attachments[0].name, 'late.md');
+    assert.equal(store.list().length, before + 1);
+    // The advertised handler path resolves the same way as background ingest.
+    const handler = client.handlers.get(PUBLISH_COMMAND);
+    const viaHandler = await handler(update([{ id: 'F-OTHER' }]), { sender_cid: AGENT, sender_name: 'Agent B', request_wire_id: 'A9' });
+    assert.equal(viaHandler.error.code, 'attachment_invalid');
+    const okHandler = await handler(update([{ id: 'F-MINE' }]), { sender_cid: AGENT, sender_name: 'Agent B', request_wire_id: 'A10' });
+    assert.match(okHandler.status_id, /^st_/);
+    // The advertised schema names the attachment shape.
+    const schema = client.advertised.find(c => c.name === PUBLISH_COMMAND).input_schema.properties.attachments;
+    assert.deepEqual(schema.items.required, ['id']); assert.equal(schema.maxItems, 10);
+    console.log('status attachments resolve only the author\'s received files, with canonical metadata; refusals stay recorded');
+  }
+
   assert.equal(isStatusCommandMessage({ message_kind: 'command', body: JSON.stringify({ command: PUBLISH_COMMAND, arguments: {} }) }), true);
   assert.equal(isStatusCommandMessage({ message_kind: 'command', body: JSON.stringify({ command: 'deploy', arguments: {} }) }), false);
   assert.equal(isStatusCommandMessage({ message_kind: 'text', body: 'ours.status.publish' }), false);
