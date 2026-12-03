@@ -714,12 +714,15 @@ const ROUTES: Record<string, Handler> = {
 
   // ---- external agents' statuses (canonical here; Fleet agents' statuses stay in Fleet) -------------------------
   'GET /api/statuses': async ({ deps, query }) => {
-    const extra = [...query.keys()].filter(key => !['scope', 'agent', 'after', 'limit'].includes(key) || query.getAll(key).length !== 1);
+    const extra = [...query.keys()].filter(key => !['scope', 'agent', 'after', 'limit', 'filter'].includes(key) || query.getAll(key).length !== 1);
     if (extra.length) throw bad(`unexpected query ${extra[0]}`);
+    // `filter=eligible`: only unseen statuses and open questions, counted and paged as their own set.
+    const filter = query.get('filter');
+    if (filter !== null && filter !== 'eligible') throw bad('filter must be eligible');
     try {
       const after = query.get('after') ?? undefined, limit = query.get('limit');
       return listFeed(statusService(deps).store, feedScope({ scope: query.get('scope') ?? undefined, agent: query.get('agent') ?? undefined }),
-        { ...(after === undefined ? {} : { after }), ...(limit === null ? {} : { limit: Number(limit) }) });
+        { ...(after === undefined ? {} : { after }), ...(limit === null ? {} : { limit: Number(limit) }), ...(filter === 'eligible' ? { eligible: true } : {}) });
     } catch (error) { throw statusHttpError(error); }
   },
   'GET /api/statuses/:statusId': async ({ deps, params }) => {

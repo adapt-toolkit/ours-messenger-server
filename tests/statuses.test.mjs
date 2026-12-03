@@ -216,7 +216,7 @@ try {
 
   // --- feed: chronological, scopes, seen; request_key idempotency ---
   {
-    const { store, client, service } = await setup();
+    const { store, client, service, outbox } = await setup();
     await service.start();
     client.deliver('W1', AGENT, PUBLISH_COMMAND, { kind: 'update', title: 'One', body: 'b', request_key: 'k1' });
     client.deliver('W2', OTHER, PUBLISH_COMMAND, question);
@@ -238,7 +238,20 @@ try {
     const after = listFeed(store, feedScope({}));
     assert.equal(after.unseen, 1, 'an open question stays unseen when displayed');
     assert.notEqual(after.scope_version, feed.scope_version);
-    console.log('feed is chronological per scope; open questions stay unseen; request_key replays');
+    // Eligible: only what still needs the Owner, counted as its own set; the seen update left it.
+    const eligible = listFeed(store, feedScope({}), { eligible: true });
+    assert.deepEqual(eligible.items.map(item => item.status_id), [q.status_id]);
+    assert.equal(eligible.total, 1); assert.equal(eligible.opens_at, q.status_id); assert.equal(eligible.eligible, true);
+    // A cursor whose status became seen still continues after its position.
+    assert.deepEqual(listFeed(store, feedScope({}), { eligible: true, after: update.status_id }).items.map(item => item.status_id),
+      after.items.slice(after.items.findIndex(item => item.status_id === update.status_id) + 1).filter(item => !item.seen).map(item => item.status_id));
+    // Seeing the update read its notification row (by event ID); the question's waits for its answer.
+    const resolved = (id) => (store.get(id).notification_events ?? []).some(e => e.op === 'resolve' && e.eventId === `status:${id}:1`)
+      || outbox['entries'].some(e => e.operation === 'resolve' && e.value.eventId === `status:${id}:1`)
+      || accepted.some(a => a.path === '/api/v1/resolve' && a.value.eventId === `status:${id}:1`);
+    assert.ok(resolved(update.status_id), 'seen update resolves its notification');
+    assert.ok(!resolved(q.status_id), 'a displayed open question keeps its notification');
+    console.log('feed is chronological per scope; open questions stay unseen; eligible listing; seen reads notification; request_key replays');
   }
 
   // --- outbox: status sends then resolves over HTTP; a 404 resolve is done; contact pushes untouched ---

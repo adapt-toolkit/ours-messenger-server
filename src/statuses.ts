@@ -470,7 +470,11 @@ export class MessengerStatusStore {
     const current = this.require(statusId);
     const awaiting = current.kind === 'question' && current.state === 'active' && !current.answer;
     if (awaiting || revision !== current.revision || (current.seen_revision ?? 0) >= revision) return current;
-    const seen = { ...current, seen_revision: revision };
+    // Seeing an update or alert reads its notification too (that status's own rows, by event ID), so the
+    // Notifications screen and unread totals follow the feed. A question is resolved by its answer or end instead.
+    const seen = withEvents({ ...current, seen_revision: revision }, current.kind === 'question' ? []
+      : Array.from({ length: revision - (current.seen_revision ?? 0) }, (_, index) =>
+        ({ op: 'resolve' as const, eventId: statusEventId({ status_id: current.status_id, revision: (current.seen_revision ?? 0) + index + 1 }) })));
     this.write(seen);
     this.changed();
     return seen;
@@ -538,25 +542,33 @@ export function publicStatus(status: StatusRecord) {
   return { ...visible, seen: statusSeen(status), awaits_owner: statusAwaitsOwner(status) };
 }
 
-/** One chronological page (D3); `after` continues after a returned status ID. Totals cover the whole scope. */
-export function listFeed(store: MessengerStatusStore, scope: FeedScope, options: { after?: string; limit?: number } = {}) {
+/**
+ * One chronological page (D3); `after` continues after a returned status ID. Totals cover the whole scope.
+ * `eligible` lists only unseen statuses (an open question stays unseen until answered or ended): totals, `opens_at`
+ * and pages then cover that set. `after` stays a position in the whole scope, so it survives its status being seen.
+ */
+export function listFeed(store: MessengerStatusStore, scope: FeedScope, options: { after?: string; limit?: number; eligible?: boolean } = {}) {
   const limit = options.limit ?? 100;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > FEED_PAGE_MAX) throw new StatusError('invalid_request', `limit must be 1-${FEED_PAGE_MAX}`);
-  const all = store.list().filter(status => scope.kind === 'global' || status.author.identity_cid === scope.identityCid).map(feedItem)
+  const scoped = store.list().filter(status => scope.kind === 'global' || status.author.identity_cid === scope.identityCid).map(feedItem)
     .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.status_id.localeCompare(b.status_id));
-  let start = 0;
+  let from = 0;
   if (options.after !== undefined) {
-    start = all.findIndex(item => item.status_id === options.after) + 1;
-    if (!start) throw new StatusError('invalid_request', 'after must be a status ID in this scope');
+    from = scoped.findIndex(item => item.status_id === options.after) + 1;
+    if (!from) throw new StatusError('invalid_request', 'after must be a status ID in this scope');
   }
-  const page = all.slice(start, start + limit);
+  const listed = scoped.map((item, position) => ({ item, position })).filter(({ item }) => !options.eligible || !item.seen);
+  const all = listed.map(({ item }) => item);
+  const start = listed.findIndex(({ position }) => position >= from);
+  const page = start < 0 ? [] : all.slice(start, start + limit);
   const unseen = all.filter(item => !item.seen);
   return {
-    items: page, next_after: start + page.length < all.length ? page.at(-1)!.status_id : null,
+    items: page, next_after: start >= 0 && start + page.length < all.length ? page.at(-1)!.status_id : null,
     total: all.length, unseen: unseen.length,
     open_questions: all.filter(item => item.awaits_owner).map(item => item.status_id),
     opens_at: unseen[0]?.status_id ?? all.at(-1)?.status_id ?? null,
     caught_up: unseen.length === 0,
     scope_version: createHash('sha256').update(JSON.stringify(all)).digest('hex').slice(0, 32),
+    ...(options.eligible ? { eligible: true as const } : {}),
   };
 }
