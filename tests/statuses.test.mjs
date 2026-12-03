@@ -112,6 +112,15 @@ try {
     assert.equal(sends[0].payload.delivery, 'until-resolved'); assert.equal(sends[0].payload.title, 'Agent B asks: Which database?');
     assert.equal(sends[0].payload.body, 'We need to pick one.'); assert.equal(sends[1].payload.delivery, 'inbox');
     assert.equal(store.get(status.status_id).notification_events, undefined, 'handed-off events are cleared');
+    // The daemon marks rows read before any handler runs; a crash right there must not lose the status.
+    client.deliver('W-CRASH', AGENT, PUBLISH_COMMAND, { kind: 'alert', title: 'Disk full', body: 'x' });
+    const consume = client.getMessages;
+    client.getMessages = async ({ wire_ids }) => { for (const wire of wire_ids) client.unread.delete(wire); throw new Error('crashed after consuming'); };
+    await assert.rejects(service.ingest(), /crashed/);
+    client.getMessages = consume;
+    assert.equal(client.unread.has('W-CRASH'), false);
+    assert.equal(store.ingested('W-CRASH').outcome.ok, true, 'applied durably before the row was consumed');
+    assert.ok(store.list().some(status => status.title === 'Disk full'));
     console.log('ingest is durable before consumption, idempotent by wire ID, and authored by the sender');
   }
 
