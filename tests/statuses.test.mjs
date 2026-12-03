@@ -105,6 +105,7 @@ try {
     client.deliver('W3', AGENT, PUBLISH_COMMAND, { ...question, author: OTHER });
     await service.ingest();
     assert.equal(client.results[2].outcome.result.error.code, 'invalid_request');
+    assert.match(client.results[2].outcome.result.error.message, /author is the authenticated sender/);
     // Push: one until-resolved send for the question, one inbox send for the update, status targets, frozen text.
     const sends = outbox['entries'].filter(e => e.payload);
     assert.equal(sends.length, 2);
