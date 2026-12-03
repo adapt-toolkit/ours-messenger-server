@@ -143,9 +143,10 @@ export class StatusService {
       const given = item && typeof item === 'object' && !Array.isArray(item) ? item as Record<string, unknown> : undefined;
       if (typeof given?.id !== 'string') return args; // validation reports the shape
       const file = this.client.getFileInfo ? await this.client.getFileInfo({ wire_id: given.id }) : null;
-      if (!file || file.direction !== 'in')
+      if (!file)
         throw new StatusError('attachment_not_received', `attachments[${index}] is not a file received from you; send the file first, then publish`);
-      if (canonicalCid(file.from.id) !== canonicalCid(authorCid))
+      // Another contact's file, or one the Owner sent, is never presented as the author's.
+      if (file.direction !== 'in' || canonicalCid(file.from.id) !== canonicalCid(authorCid))
         throw new StatusError('attachment_invalid', `attachments[${index}] was not sent by you`);
       const canonical = { id: file.wire_id, name: file.filename, media_type: file.mime, size: file.size, sha256: file.sha256 };
       for (const key of ['name', 'media_type', 'size', 'sha256'] as const)

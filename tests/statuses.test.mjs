@@ -389,13 +389,13 @@ try {
     assert.match(outcome('A2').status_id, /^st_/);
     assert.equal(outcome('A3').error.code, 'attachment_invalid');
     assert.equal(outcome('A4').error.code, 'attachment_invalid');
-    // Another contact's file, the Owner's own file and an unknown wire are never presented as the author's.
+    // Another contact's file and the Owner's own file are refused as not the author's; an unknown wire as not received.
     client.deliver('A5', AGENT, PUBLISH_COMMAND, update([{ id: 'F-OTHER' }]));
     client.deliver('A6', AGENT, PUBLISH_COMMAND, update([{ id: 'F-OWNER' }]));
     client.deliver('A7', AGENT, PUBLISH_COMMAND, update([{ id: 'F-LATER' }]));
     await service.ingest();
     assert.equal(outcome('A5').error.code, 'attachment_invalid');
-    assert.equal(outcome('A6').error.code, 'attachment_not_received');
+    assert.equal(outcome('A6').error.code, 'attachment_invalid');
     assert.equal(outcome('A7').error.code, 'attachment_not_received');
     const before = store.list().length;
     // A refused command stays refused, also once the file arrives; a NEW command then publishes.
