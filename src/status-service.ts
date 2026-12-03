@@ -22,6 +22,8 @@ import {
   AlreadyAnsweredError, canonicalCid, MessengerStatusStore, STATUS_ATTACHMENTS_MAX, StatusError, type AnswerInput, type StatusAttachment, type StatusRecord,
 } from './statuses.js';
 
+const ATTACHMENT_KEYS = ['id', 'name', 'media_type', 'size', 'sha256'];
+
 export const PUBLISH_COMMAND = 'ours.status.publish';
 export const CLOSE_COMMAND = 'ours.status.close';
 export const ANSWER_COMMAND = 'ours.status.answer';
@@ -142,6 +144,10 @@ export class StatusService {
     for (const [index, item] of raw.entries()) {
       const given = item && typeof item === 'object' && !Array.isArray(item) ? item as Record<string, unknown> : undefined;
       if (typeof given?.id !== 'string') return args; // validation reports the shape
+      // The attachment shape is closed: a field this server does not know is refused, never dropped.
+      const unknown = Object.keys(given).find(key => !ATTACHMENT_KEYS.includes(key));
+      if (unknown !== undefined)
+        throw new StatusError('attachment_invalid', `attachments[${index}].${unknown} is not a known attachment field`);
       const file = this.client.getFileInfo ? await this.client.getFileInfo({ wire_id: given.id }) : null;
       if (!file)
         throw new StatusError('attachment_not_received', `attachments[${index}] is not a file received from you; send the file first, then publish`);

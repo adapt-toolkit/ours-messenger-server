@@ -410,6 +410,10 @@ try {
     const handler = client.handlers.get(PUBLISH_COMMAND);
     const viaHandler = await handler(update([{ id: 'F-OTHER' }]), { sender_cid: AGENT, sender_name: 'Agent B', request_wire_id: 'A9' });
     assert.equal(viaHandler.error.code, 'attachment_invalid');
+    // An unknown attachment field is refused, not silently dropped.
+    const extra = await handler(update([{ id: 'F-MINE', url: 'https://example.invalid/x' }]), { sender_cid: AGENT, sender_name: 'Agent B', request_wire_id: 'A11' });
+    assert.equal(extra.error.code, 'attachment_invalid');
+    assert.match(extra.error.message, /attachments\[0\]\.url/);
     const okHandler = await handler(update([{ id: 'F-MINE' }]), { sender_cid: AGENT, sender_name: 'Agent B', request_wire_id: 'A10' });
     assert.match(okHandler.status_id, /^st_/);
     // The advertised schema names the attachment shape.
