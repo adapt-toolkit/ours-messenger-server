@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { MessengerStatusStore, listFeed, feedScope, StatusError, AlreadyAnsweredError } from '../src/statuses.ts';
 import { StatusService, PUBLISH_COMMAND, CLOSE_COMMAND, ANSWER_COMMAND, isStatusCommandMessage } from '../src/status-service.ts';
@@ -259,6 +259,75 @@ try {
       target: { kind: 'status', authorCid: AGENT, statusId: 'st_abcdefgh1' } }), /Invalid/);
     assert.throws(() => outbox.enqueueEvent({ eventId: 'other:1', title: 't', body: 'b', target: { kind: 'status', authorCid: AGENT, statusId: 'st_abcdefgh1' } }), /Invalid/);
     console.log('status pushes send and resolve through the durable outbox');
+  }
+
+  // --- exact crash boundaries: replay of the same command message never duplicates and completes a supersede ---
+  {
+    // A bare store (no service attached), so pending push work stays visible on the status for inspection.
+    const dir = mkdtempSync(join('.test-artifacts', 'statuses-crash-'));
+    const store = new MessengerStatusStore(dir, OWNER);
+    // (1) The status is durable but its ingest record is not (crash between the two writes), no request_key.
+    const first = store.publish({ cid: AGENT, name: 'Agent B' }, question, 'wire-one');
+    const reopened = new MessengerStatusStore(dir, OWNER);
+    assert.equal(reopened.ingested('wire-one'), undefined);
+    const replay = reopened.ingestPublish({ cid: AGENT, name: 'Agent B' }, question, 'wire-one');
+    assert.deepEqual(replay, { ok: true, status_id: first.status.status_id });
+    assert.equal(reopened.list().length, 1, 'no second question');
+    assert.equal(reopened.get(first.status.status_id).notification_events.filter(e => e.op === 'send').length, 1, 'no second push');
+    // The same arguments in a DIFFERENT message are a different status (wire-bound identity, not content-bound).
+    reopened.ingestPublish({ cid: AGENT }, question, 'wire-two');
+    assert.equal(reopened.list().length, 2);
+    // Another author's same wire ID cannot collide with or replay this author's status.
+    const foreign = reopened.ingestPublish({ cid: OTHER }, question, 'wire-three');
+    assert.equal(reopened.get(foreign.status_id).author.identity_cid, OTHER);
+
+    // (2) The replacement is durable, the older question is not yet closed, and no ingest record (crash in publish).
+    const older = reopened.publish({ cid: AGENT }, { ...question, title: 'Older' }, 'wire-older').status;
+    const olderFile = join(reopened.dir, `${older.status_id}.json`), olderBefore = readFileSync(olderFile, 'utf8');
+    const replacementArgs = { ...question, title: 'Replacement', supersedes: older.status_id };
+    const replacement = reopened.publish({ cid: AGENT }, replacementArgs, 'wire-replacement').status;
+    writeFileSync(olderFile, olderBefore);   // the exact boundary state: older still active
+    const again = new MessengerStatusStore(dir, OWNER);
+    assert.equal(again.get(older.status_id).state, 'active');
+    const recovered = again.ingestPublish({ cid: AGENT }, replacementArgs, 'wire-replacement');
+    assert.deepEqual(recovered, { ok: true, status_id: replacement.status_id });
+    assert.equal(again.get(older.status_id).state, 'closed', 'the replay closes the superseded question before success');
+    assert.equal(again.get(older.status_id).closed.superseded_by, replacement.status_id);
+    assert.ok(again.get(older.status_id).notification_events.some(e => e.op === 'resolve'));
+    // The same with request_key (the request_key identity path).
+    const older2 = again.publish({ cid: AGENT }, { ...question, title: 'Older2' }, 'wire-o2').status;
+    const older2File = join(again.dir, `${older2.status_id}.json`), older2Before = readFileSync(older2File, 'utf8');
+    const keyed = { ...question, title: 'Keyed', supersedes: older2.status_id, request_key: 'replace-1' };
+    again.publish({ cid: AGENT }, keyed, 'wire-k1');
+    writeFileSync(older2File, older2Before);
+    const keyedReplay = new MessengerStatusStore(dir, OWNER).ingestPublish({ cid: AGENT }, keyed, 'wire-k1');
+    assert.equal(keyedReplay.ok, true);
+    assert.equal(new MessengerStatusStore(dir, OWNER).get(older2.status_id).state, 'closed');
+    console.log('crash boundaries: same-wire replay never duplicates and completes a pending supersede before success');
+  }
+
+  // --- retained push work progresses when the outbox recovers, through the existing recovery tick only ---
+  {
+    const dir = mkdtempSync(join('.test-artifacts', 'statuses-capacity-'));
+    const store = new MessengerStatusStore(dir, OWNER);
+    let capacity = false; const admitted = [];
+    const outbox = { enqueueEvent(payload) { if (!capacity) return false; admitted.push(payload.eventId); return true; },
+      enqueueResolve(id) { admitted.push(`resolve:${id}`); }, prompt() {} };
+    const client = fakeClient();
+    const service = new StatusService(store, client, outbox);
+    await service.start();
+    const status = store.publish({ cid: AGENT }, { kind: 'update', title: 'Quiet', body: 'x' }, 'wire-quiet').status;
+    assert.deepEqual(admitted, [], 'refused while the outbox is full');
+    assert.equal(store.get(status.status_id).notification_events.length, 1, 'the refused event stays durable on the status');
+    capacity = true;
+    await service.ingest();
+    assert.deepEqual(admitted, [], 'ingest alone does not hand off push work');
+    await service.recover();   // the server's existing 30 s recovery tick, with no status traffic
+    assert.deepEqual(admitted, [`status:${status.status_id}:1`], 'admitted once');
+    assert.equal(store.get(status.status_id).notification_events, undefined);
+    await service.recover();
+    assert.equal(admitted.length, 1, 'never admitted twice');
+    console.log('retained push work is handed off by the recovery tick once the outbox recovers');
   }
 
   // --- a status command is pushed as its status only, never also as a raw chat message ---

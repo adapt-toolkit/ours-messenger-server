@@ -335,9 +335,11 @@ export class MessengerStatusStore {
     const input = validatePublish(raw);
     const cid = canonicalCid(author.cid);
     const at = now.toISOString();
+    // A durable replay identity in both cases: the author's request_key, or else the command message's wire ID. A crash
+    // after the status is written but before its ingest record therefore finds this same status on replay.
     const id = input.request_key
       ? `st_m${createHash('sha256').update(`${cid}\0${input.request_key}`).digest('hex').slice(0, 32)}`
-      : `st_${Date.now().toString(36)}${randomBytes(10).toString('hex')}`;
+      : `st_w${createHash('sha256').update(`${cid}\0${requestWireId}`).digest('hex').slice(0, 32)}`;
     const name = author.name?.trim() ? author.name.trim().slice(0, 120) : undefined;
     const record: StatusRecord = {
       version: 1, status_id: id, source: 'messenger', kind: input.kind,
@@ -352,24 +354,33 @@ export class MessengerStatusStore {
     if (existing) {
       if (existing.author.identity_cid !== cid || content(existing) !== content(record))
         throw new StatusError('idempotency_conflict', 'request_key was already used for a different status');
-      return { status: existing, replayed: true };
+      // A replay first completes what the original publish may not have: closing the question it supersedes.
+      const superseded = this.closeSuperseded(existing, at);
+      if (superseded) this.changed();
+      return { status: existing, replayed: true, ...(superseded ? { superseded } : {}) };
     }
-    let older: StatusRecord | undefined;
     if (input.supersedes) {
-      older = this.get(input.supersedes);
+      const older = this.get(input.supersedes);
       if (!older || older.author.identity_cid !== cid) throw new StatusError('not_found', 'the superseded status does not exist for this author');
       if (older.kind !== 'question') invalid('only a question can be superseded');
     }
-    // The new question is durable first: a crash before the older one closes leaves both open, never neither.
+    // The new question is durable first: a crash before the older one closes leaves both open, and the replay of the
+    // same command (same ID) closes the older one before it reports success.
     const published = withEvents(record, [sendEvent(record)]);
     this.write(published);
-    let superseded: StatusRecord | undefined;
-    if (older?.state === 'active') {
-      superseded = withEvents({ ...older, state: 'closed', closed: { reason: 'superseded', at, superseded_by: id }, updated_at: at }, resolveEvents(older));
-      this.write(superseded);
-    }
+    const superseded = this.closeSuperseded(published, at);
     this.changed();
     return { status: published, replayed: false, ...(superseded ? { superseded } : {}) };
+  }
+
+  /** Close the author's older question this one supersedes, if it is still open. Idempotent. */
+  private closeSuperseded(status: StatusRecord, at: string): StatusRecord | undefined {
+    if (!status.supersedes) return undefined;
+    const older = this.get(status.supersedes);
+    if (!older || older.author.identity_cid !== status.author.identity_cid || older.kind !== 'question' || older.state !== 'active') return undefined;
+    const superseded = withEvents({ ...older, state: 'closed', closed: { reason: 'superseded', at, superseded_by: status.status_id }, updated_at: at }, resolveEvents(older));
+    this.write(superseded);
+    return superseded;
   }
 
   /** The author closes its own status; an unanswered open question's notification is resolved. Idempotent. */

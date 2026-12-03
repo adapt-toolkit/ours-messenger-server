@@ -427,8 +427,10 @@ export async function start(
       // A failure here (e.g. advertising the catalog) is reported, never fatal to the Messenger; ingest still runs.
       await statuses.start().catch(error => reportFailure(log.warn, 'status service start', error));
       const ingest = () => { void statuses!.ingest().catch(error => reportFailure(log.warn, 'status ingest', error)); };
-      // An arriving message prompts ingest; the slow timer only covers a missed prompt (nothing is consumed unread).
-      statusTimer = setInterval(ingest, 30_000); statusTimer.unref();
+      // An arriving message prompts ingest. The slow recovery tick hands off push work a full or failing outbox refused
+      // and covers a missed ingest prompt (nothing is consumed unread). It never re-sends an answer.
+      statusTimer = setInterval(() => { void statuses!.recover().catch(error => reportFailure(log.warn, 'status recovery', error)); }, 30_000);
+      statusTimer.unref();
       const base = notificationDelivery;
       notificationDeliveryWithStatuses = { admit: (record, ...rest) => {
         if (record.event === 'message_received') ingest();

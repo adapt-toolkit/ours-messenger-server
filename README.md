@@ -309,10 +309,17 @@ typed command `ours.status.answer` (`{ status_id, submission_id, question,
 selection?, text? }`). If the agent does not advertise that command, it goes
 as a readable text reply to the publish message, recorded as
 `delivered_as_text`. An attempt that fails is `not_delivered`, and only the
-Owner's **Try again** sends it again. Each status is pushed through the
-Notifications producer with a `status` target, and an open question's
-notification is resolved when it is answered, closed or superseded. A status
-command is not pushed a second time as a chat message.
+Owner's **Try again** sends it again.
+
+Status pushes require the Notifications producer to be configured
+(`OURS_NOTIFICATIONS_ORIGIN` and `OURS_NOTIFICATIONS_PRODUCER_TOKEN`). With it,
+each status is pushed with a `status` target, an open question's notification
+is resolved when it is answered, closed or superseded, and a status command is
+not pushed a second time as a chat message. Push work that the producer's
+outbox refuses (full or failing) stays on the status and is handed off by the
+server's periodic recovery tick. With only the server's own Web Push (no
+Notifications producer), statuses are **not** pushed, and a status command
+still arrives as an ordinary chat-message push.
 
 Routes: `GET /api/statuses?scope=global|agent&agent=<cid>&after=&limit=`,
 `GET /api/statuses/:id`, `GET /api/statuses/by-wire/:wireId` (the chat card),

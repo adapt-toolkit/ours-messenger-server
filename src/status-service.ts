@@ -144,24 +144,42 @@ export class StatusService {
     if (ours.length) await this.client.getMessages({ wire_ids: ours });
   }
 
-  /** Hand committed push work to the durable outbox, then clear it from the status (replay-safe by event ID). */
+  /**
+   * Hand committed push work to the durable outbox, then clear it from the status (replay-safe by event ID). Oldest
+   * status first; a status's events stay in order (a resolve never overtakes its send). Work that is refused (outbox
+   * full) or fails (storage) stays on the status and is handed off by the next call — every change, and the server's
+   * existing periodic recovery tick (`recover`), so it progresses without unrelated status traffic or a restart.
+   */
   flushNotifications(): void {
     if (!this.outbox) return;
-    for (const status of this.store.list()) {
+    let statuses: StatusRecord[];
+    try { statuses = this.store.list().sort((a, b) => a.created_at.localeCompare(b.created_at) || a.status_id.localeCompare(b.status_id)); }
+    catch (error) { this.warn(`Status notifications pending: ${(error as Error).message}`); return; }
+    let full = false;
+    for (const status of statuses) {
       const events = status.notification_events ?? [];
       if (!events.length) continue;
       const handed = new Set<string>();
-      for (const event of events) {
-        if (event.op === 'send') {
-          const accepted = this.outbox.enqueueEvent({ eventId: event.eventId, title: event.title, body: event.body,
-            target: { kind: 'status', authorCid: status.author.identity_cid, statusId: status.status_id }, delivery: event.delivery });
-          if (!accepted) { this.warn('Notification outbox is full; status push stays pending'); break; }
-        } else this.outbox.enqueueResolve(event.eventId);
-        handed.add(`${event.op}:${event.eventId}`);
-      }
-      this.store.clearEvents(status.status_id, handed);
+      try {
+        for (const event of events) {
+          if (event.op === 'send') {
+            const accepted = this.outbox.enqueueEvent({ eventId: event.eventId, title: event.title, body: event.body,
+              target: { kind: 'status', authorCid: status.author.identity_cid, statusId: status.status_id }, delivery: event.delivery });
+            if (!accepted) { full = true; break; }
+          } else this.outbox.enqueueResolve(event.eventId);
+          handed.add(`${event.op}:${event.eventId}`);
+        }
+        this.store.clearEvents(status.status_id, handed);
+      } catch (error) { this.warn(`Status notifications pending for ${status.status_id}: ${(error as Error).message}`); }
+      if (full) { this.warn('Notification outbox is full; status pushes stay pending'); break; }
     }
     this.outbox.prompt();
+  }
+
+  /** The periodic recovery tick: hand off retained push work, then ingest any status command a prompt missed. */
+  recover(): Promise<void> {
+    this.flushNotifications();
+    return this.ingest();
   }
 
   /** The Owner answers (feed or chat): first answer wins; delivery is attempted once, receipt-checked. */
