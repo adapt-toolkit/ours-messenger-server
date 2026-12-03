@@ -85,6 +85,8 @@ export interface StatusRecord {
   request_wire_id: string;
   answer?: StatusAnswer;
   seen_revision?: number;
+  /** The seen revision whose notification rows were resolved (seen before that link existed: absent). */
+  seen_notified?: number;
   notification_events?: StatusNotificationEvent[];
   created_at: string;
   updated_at: string;
@@ -218,6 +220,10 @@ const sendEvent = (status: StatusRecord): StatusNotificationEvent =>
 /** Ending an unanswered open question resolves its pending notification. */
 const resolveEvents = (status: StatusRecord): StatusNotificationEvent[] =>
   status.kind === 'question' && status.state === 'active' && !status.answer ? [{ op: 'resolve', eventId: statusEventId(status) }] : [];
+/** Resolves for the rows of revisions seen since the last link (a revision that never pushed is "event not found"). */
+const seenResolves = (status: StatusRecord, revision: number): StatusNotificationEvent[] => status.kind === 'question' ? []
+  : Array.from({ length: Math.max(0, revision - (status.seen_notified ?? 0)) }, (_, index) =>
+    ({ op: 'resolve' as const, eventId: statusEventId({ status_id: status.status_id, revision: (status.seen_notified ?? 0) + index + 1 }) }));
 const withEvents = (status: StatusRecord, events: StatusNotificationEvent[]): StatusRecord =>
   events.length ? { ...status, notification_events: [...(status.notification_events ?? []), ...events] } : status;
 const content = (r: Pick<StatusRecord, 'kind' | 'title' | 'body' | 'attachments' | 'interaction' | 'supersedes'>) =>
@@ -470,10 +476,28 @@ export class MessengerStatusStore {
     const current = this.require(statusId);
     const awaiting = current.kind === 'question' && current.state === 'active' && !current.answer;
     if (awaiting || revision !== current.revision || (current.seen_revision ?? 0) >= revision) return current;
-    const seen = { ...current, seen_revision: revision };
+    // Seeing an update or alert reads its notification too (that status's own rows, by event ID), so the
+    // Notifications screen and unread totals follow the feed. A question is resolved by its answer or end instead.
+    const seen = withEvents({ ...current, seen_revision: revision, seen_notified: revision }, seenResolves(current, revision));
     this.write(seen);
     this.changed();
     return seen;
+  }
+
+  /**
+   * Statuses seen before seeing read their notification keep an unread row: resolve each once by its own event ID.
+   * Idempotent; returns how many statuses it linked.
+   */
+  resolveSeenNotifications(): number {
+    let linked = 0;
+    for (const current of this.list()) {
+      const seen = current.seen_revision ?? 0;
+      if (current.kind === 'question' || seen <= (current.seen_notified ?? 0)) continue;
+      this.write(withEvents({ ...current, seen_notified: seen }, seenResolves(current, seen)));
+      linked++;
+    }
+    if (linked) this.changed();
+    return linked;
   }
 
   /** Remove handed-off notification events (after the outbox durably accepted them). */
@@ -534,29 +558,37 @@ export function feedItem(status: StatusRecord): FeedItem {
 
 /** The stored envelope plus the derived Owner state the cards render. */
 export function publicStatus(status: StatusRecord) {
-  const { version: _version, request_key: _key, seen_revision: _seen, notification_events: _events, ...visible } = status;
+  const { version: _version, request_key: _key, seen_revision: _seen, seen_notified: _notified, notification_events: _events, ...visible } = status;
   return { ...visible, seen: statusSeen(status), awaits_owner: statusAwaitsOwner(status) };
 }
 
-/** One chronological page (D3); `after` continues after a returned status ID. Totals cover the whole scope. */
-export function listFeed(store: MessengerStatusStore, scope: FeedScope, options: { after?: string; limit?: number } = {}) {
+/**
+ * One chronological page (D3); `after` continues after a returned status ID. Totals cover the whole scope.
+ * `eligible` lists only unseen statuses (an open question stays unseen until answered or ended): totals, `opens_at`
+ * and pages then cover that set. `after` stays a position in the whole scope, so it survives its status being seen.
+ */
+export function listFeed(store: MessengerStatusStore, scope: FeedScope, options: { after?: string; limit?: number; eligible?: boolean } = {}) {
   const limit = options.limit ?? 100;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > FEED_PAGE_MAX) throw new StatusError('invalid_request', `limit must be 1-${FEED_PAGE_MAX}`);
-  const all = store.list().filter(status => scope.kind === 'global' || status.author.identity_cid === scope.identityCid).map(feedItem)
+  const scoped = store.list().filter(status => scope.kind === 'global' || status.author.identity_cid === scope.identityCid).map(feedItem)
     .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.status_id.localeCompare(b.status_id));
-  let start = 0;
+  let from = 0;
   if (options.after !== undefined) {
-    start = all.findIndex(item => item.status_id === options.after) + 1;
-    if (!start) throw new StatusError('invalid_request', 'after must be a status ID in this scope');
+    from = scoped.findIndex(item => item.status_id === options.after) + 1;
+    if (!from) throw new StatusError('invalid_request', 'after must be a status ID in this scope');
   }
-  const page = all.slice(start, start + limit);
+  const listed = scoped.map((item, position) => ({ item, position })).filter(({ item }) => !options.eligible || !item.seen);
+  const all = listed.map(({ item }) => item);
+  const start = listed.findIndex(({ position }) => position >= from);
+  const page = start < 0 ? [] : all.slice(start, start + limit);
   const unseen = all.filter(item => !item.seen);
   return {
-    items: page, next_after: start + page.length < all.length ? page.at(-1)!.status_id : null,
+    items: page, next_after: start >= 0 && start + page.length < all.length ? page.at(-1)!.status_id : null,
     total: all.length, unseen: unseen.length,
     open_questions: all.filter(item => item.awaits_owner).map(item => item.status_id),
     opens_at: unseen[0]?.status_id ?? all.at(-1)?.status_id ?? null,
     caught_up: unseen.length === 0,
     scope_version: createHash('sha256').update(JSON.stringify(all)).digest('hex').slice(0, 32),
+    ...(options.eligible ? { eligible: true as const } : {}),
   };
 }

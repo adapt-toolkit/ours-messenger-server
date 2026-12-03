@@ -104,6 +104,8 @@ export class StatusService {
         this.store.settleDelivery(status.status_id, delivery.command_id, { state: 'not_delivered', command_id: delivery.command_id,
           at: now.toISOString(), reason: 'the server restarted before the delivery result was known; use Try again if the agent did not receive it' });
     }
+    // Rows of statuses seen before seeing read their notification: resolved once, by their own event IDs.
+    try { this.store.resolveSeenNotifications(); } catch (error) { this.warn(`Seen status notifications not linked yet: ${(error as Error).message}`); }
     this.flushNotifications();
     await this.ingest();
   }
