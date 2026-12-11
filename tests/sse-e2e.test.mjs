@@ -32,6 +32,7 @@ const deps = {
   watcherStats: () => ({}),
   events,
   identityCid: 'BOUND-CID',
+  identityKey: 'Me@BOUND-CID',
   sseHeartbeatMs: 10_000,
 };
 const req = new FakeRequest();
@@ -60,7 +61,7 @@ const decode = (frame) => ({
 });
 const [connected, inbound, read, reconnected] = frames.map(decode);
 assert.equal(connected.event, 'sync_required');
-assert.deepEqual(connected.data, { v: 1, reason: 'connected', identity: 'BOUND-CID' });
+assert.deepEqual(connected.data, { v: 1, reason: 'connected', identity: 'Me@BOUND-CID' });
 assert.ok(!connected.raw.includes('id:'), 'v1 promises no event replay id');
 assert.deepEqual(inbound.data, { v: 1, contact_id: 'PEER', wire_id: 'WIRE', date: 'DATE' });
 assert.deepEqual(read.data, { v: 1, contact_id: 'PEER', kind: 'read', wire_ids: ['WIRE'], date: 'DATE2' });

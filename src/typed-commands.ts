@@ -9,7 +9,7 @@ export const MAX_JSON_DEPTH = 12;
 export const MAX_JSON_NODES = 2_048;
 
 export interface CommandCatalogView {
-  readonly recipient_cid: string;
+  readonly recipient_cid: string; // the recipient ADDRESS name@<principal CID> (field name kept for clients)
   readonly fingerprint: string;
   readonly commands: readonly CommandDefinition[];
 }
@@ -63,7 +63,7 @@ function canonical(value: JsonValue): string {
   return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`;
 }
 
-export function projectCatalog(recipientCid: string, commands: readonly CommandDefinition[]): CommandCatalogView {
+export function projectCatalog(recipient: string, commands: readonly CommandDefinition[]): CommandCatalogView {
   if (commands.length > MAX_COMMANDS) throw new Error(`command catalog exceeds ${MAX_COMMANDS} entries`);
   const projected = commands.map((command) => {
     if (!command.name || command.name.length > MAX_COMMAND_NAME_LENGTH) throw new Error('command name is invalid or too long');
@@ -78,10 +78,10 @@ export function projectCatalog(recipientCid: string, commands: readonly CommandD
     };
   });
   const fingerprint = createHash('sha256').update(canonical({
-    recipient_cid: recipientCid,
+    recipient_cid: recipient,
     commands: projected,
   } as unknown as JsonValue)).digest('base64url');
-  return { recipient_cid: recipientCid, fingerprint, commands: projected };
+  return { recipient_cid: recipient, fingerprint, commands: projected };
 }
 
 export function parseTypedEnvelope(wireKind: string, body: string): TypedEnvelope | null {

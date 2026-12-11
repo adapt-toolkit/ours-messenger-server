@@ -14,12 +14,12 @@ writeFileSync(configPath,JSON.stringify({brokerUrl:'ws://127.0.0.1:9000',port:38
 const env={...process.env,HOME:state,OURS_CONFIG:configPath,OURS_DAEMON_ID:daemonId};
 const selection={endpoint,expectedInstanceId:daemonId,credentialPath,sessionMode:'external',env:{}};
 const attach=()=>attachOursClient({...selection,leaseToken:randomUUID()});
-const defaults=name=>({name,bio:'Container continuity fixture',exposeLocal:false,localAutoAccept:true});
+const defaults=(name,type='application')=>({name,type,bio:'Container continuity fixture'});
 const bindings=()=>JSON.parse(readFileSync(oursState+'/bindings.json','utf8'));
 const owner=()=>bindings().externalLeases.find(row=>row.identity==='MessengerContainer')?.token;
-const cursor=()=>JSON.parse(readFileSync(appState+'/push.json','utf8')).identities[cid].notificationCursor;
+const cursor=()=>JSON.parse(readFileSync(appState+'/push.json','utf8')).identities[address].notificationCursor;
 const output=(stage,extra={})=>console.log(JSON.stringify({stage,...extra}));
-let broker,daemon,root,creator,sibling,peer,cid,siblingCid,rootCid,peerCid,originalOwner,previousCursor;
+let broker,daemon,root,creator,sibling,peer,address,siblingAddress,observerAddress,peerAddress,originalOwner,previousCursor;
 async function api(path,body){
  const response=await fetch(base+path,{signal:AbortSignal.timeout(3000),method:body===undefined?'GET':'POST',
   headers:body===undefined?{}:{'content-type':'application/json',origin:base,'x-ours-messenger-csrf':'1'},
@@ -28,12 +28,12 @@ async function api(path,body){
  return response.json();
 }
 async function healthy(){
- await waitFor(async()=>{const health=await api('/api/healthz');return health.status==='ok'&&health.identityCid===cid;},'actual built messenger health',45000);
+ await waitFor(async()=>{const health=await api('/api/healthz');return health.status==='ok'&&health.identityCid===address.split('@').at(-1);},'actual built messenger health',45000);
 }
 async function preserved(){
- assert.equal((await api('/api/identity')).cid,cid,'Permanent messenger CID must survive');
- assert.equal((await sibling.currentIdentity()).cid,siblingCid,'Independent sibling must survive');
- assert((await root.listIdentities()).some(row=>row.name==='ContainerRoot'&&row.cid===rootCid));
+ assert.equal((await api('/api/identity')).address,address,'Permanent messenger CID must survive');
+ assert.equal((await sibling.currentIdentity()).address,siblingAddress,'Independent sibling must survive');
+ assert((await root.listIdentities()).some(row=>row.name==='ContainerObserver'&&`${row.name}@${row.principalCid}`===observerAddress));
 }
 async function exchange(text){
  await waitFor(()=>cursor()!==null,'notification tip committed');
@@ -44,8 +44,8 @@ async function exchange(text){
  const work=(async()=>{try{for await(const chunk of response.body)frames+=new TextDecoder().decode(chunk);}catch(error){if(!abort.signal.aborted)failure=error;}})();
  try{
   await waitFor(()=>frames.includes('event: sync_required'),'SSE connected');
-  await peer.sendMessage({contact:cid,text});
-  await waitFor(async()=>(await api('/api/conversations/'+encodeURIComponent(peerCid))).messages.some(row=>row.text===text),'actual canonical message',45000);
+  await peer.sendMessage({contact:address,text});
+  await waitFor(async()=>(await api('/api/conversations/'+encodeURIComponent(peerAddress)+'/page')).messages.some(row=>row.text===text),'actual canonical message',45000);
   await waitFor(()=>{if(failure)throw failure;return frames.includes('event: message_received');},'real notification SSE',45000);
   await waitFor(()=>cursor()>before,'durable byte cursor advances',45000);
   assert(!frames.includes(text),'SSE must remain metadata-only');
@@ -59,11 +59,11 @@ try{
  await waitForPort(9000);
  daemon=startProcess(['/messenger/node_modules/@ours.network/daemon/dist/cli.js','daemon','serve'],env,'/messenger');
  await waitFor(async()=>{const response=await fetch(endpoint+'/selection',{signal:AbortSignal.timeout(1000)});return response.ok&&(await response.json()).instanceId===daemonId;},'real daemon',180000);
- root=await attach();await root.createRootIdentity({...defaults('ContainerRoot'),skipIfRootExists:false});rootCid=(await root.currentIdentity()).cid;
- creator=await attach();await creator.createIdentity(defaults('MessengerContainer'));cid=(await creator.currentIdentity()).cid;
+ root=await attach();await root.createIdentity(defaults('ContainerObserver'));observerAddress=(await root.currentIdentity()).address;
+ creator=await attach();await creator.createIdentity(defaults('MessengerContainer'));address=(await creator.currentIdentity()).address;
  await creator.releaseLease();await creator.close();creator=undefined;
- sibling=await attach();await sibling.createTemporaryIdentity(defaults('ContainerSibling'));siblingCid=(await sibling.currentIdentity()).cid;
- peer=await attach();await peer.createIdentity(defaults('ContainerPeer'));peerCid=(await peer.currentIdentity()).cid;
+ sibling=await attach();await sibling.createTemporaryIdentity(defaults('ContainerSibling'));siblingAddress=(await sibling.currentIdentity()).address;
+ peer=await attach();await peer.createPrincipal({name:'peer'});await peer.createIdentity({...defaults('ContainerPeer','agent'),principal:'peer'});peerAddress=(await peer.currentIdentity()).address;
  output('ready',{daemonId});
  for await(const step of lines){
   if(step==='initial'){
@@ -80,8 +80,8 @@ try{
    await exchange('after container recreation');output('recreated');
   }else if(step==='stopped'){
    assert(bindings().retired.includes(originalOwner),'Normal stop must retire original owner');assert(!owner());
-   assert.equal((await sibling.currentIdentity()).cid,siblingCid);
-   assert((await root.listIdentities()).some(row=>row.name==='MessengerContainer'&&row.cid===cid));output('stopped');
+   assert.equal((await sibling.currentIdentity()).address,siblingAddress);
+   assert((await root.listIdentities()).some(row=>row.name==='MessengerContainer'&&`${row.name}@${row.principalCid}`===address));output('stopped');
   }else if(step==='successor'){
    await healthy();assert(owner());assert.notEqual(owner(),originalOwner,'Normal SessionEnd requires fresh successor');
    await preserved();output('successor');

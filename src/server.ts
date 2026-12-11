@@ -406,24 +406,24 @@ export async function start(
     log.info('shared daemon ready');
 
     const bound = await bindIdentity(runtime, cfg);
-    log.info(`bound shared-daemon identity ${bound.name} (${bound.cid})`);
+    log.info(`bound shared-daemon identity ${bound.address}`);
 
-    const push = PushStore.open(cfg.stateDir, bound.cid);
+    const push = PushStore.open(cfg.stateDir, bound.address);
     log.info(`push state ready (${push.bindingCount} active subscription(s), queue=${push.queueStats().pending})`);
 
     events = new MessengerEventBus();
     const presence = new PresenceRegistry();
     delivery = new PushDeliveryQueue({
-      store: push, client: runtime.client, identityCid: bound.cid, log,
-      foregroundBindingIds: () => presence.onlineBindings(bound.cid),
+      store: push, client: runtime.client, identityCid: bound.address, log,
+      foregroundBindingIds: () => presence.onlineBindings(bound.address),
     });
     const notificationConfig = producerConfig();
-    if (notificationConfig) notificationOutbox = new MessengerNotificationProducer(cfg.stateDir, notificationConfig, bound.cid, runtime.client, log.warn);
+    if (notificationConfig) notificationOutbox = new MessengerNotificationProducer(cfg.stateDir, notificationConfig, bound.address, runtime.client, log.warn);
     const notificationDelivery = notificationOutbox ?? delivery;
     // External agents' statuses: canonical here, pushed through the existing Notifications producer (status target).
     let statuses: StatusService | undefined;
     if (cfg.typedCommands !== false) {
-      statuses = new StatusService(new MessengerStatusStore(cfg.stateDir, bound.cid), runtime.client, notificationOutbox?.outbox, log.warn);
+      statuses = new StatusService(new MessengerStatusStore(cfg.stateDir, bound.address), runtime.client, notificationOutbox?.outbox, log.warn);
       // A failure here (e.g. advertising the catalog) is reported, never fatal to the Messenger; ingest still runs.
       await statuses.start().catch(error => reportFailure(log.warn, 'status service start', error));
       const ingest = () => { void statuses!.ingest().catch(error => reportFailure(log.warn, 'status ingest', error)); };
@@ -455,6 +455,7 @@ export async function start(
       }),
       events,
       identityCid: bound.cid,
+      identityKey: bound.address,
       retireContactNotifications: notificationOutbox ? cid => notificationOutbox!.retireContact(cid) : undefined,
       ...(statuses ? { statuses } : {}),
     };
@@ -496,9 +497,9 @@ export async function start(
     presenceServer = attachPresenceServer(http, presence, {
       allowedOrigin: cfg.publicOrigin,
       verify: (frame) => {
-        if (frame.identity !== bound.cid) return null;
+        if (frame.identity !== bound.address) return null;
         const bindingId = push.bindingForCredential(frame.endpoint, frame.auth);
-        return bindingId ? { cid: bound.cid, bindingId } : null;
+        return bindingId ? { cid: bound.address, bindingId } : null;
       },
       subscribe: () => events!.subscribe(),
       onChange: (cid, online) => log.info(`presence: cid=${cid} online=${online}`),

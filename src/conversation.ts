@@ -29,6 +29,7 @@ export interface ConversationMessage {
   readonly read: boolean;
   readonly wire_id: string;
   readonly peer_cid: string;
+  readonly peer_identity?: string;
   readonly receipt: Receipt;
   readonly reply_to?: { readonly wire_id: string; readonly sentence?: number } | null;
   readonly message_kind?: string;
@@ -43,7 +44,7 @@ export interface ReceiptsResult {
 export interface ConversationPage {
   readonly contact: string;
   /** Present only on the explicit canonical-peer read contract, including empty pages. */
-  readonly peer?: { readonly kind: 'cid'; readonly cid: string };
+  readonly peer?: { readonly kind: 'address'; readonly cid: string; readonly name: string };
   /** Oldest first, as the engine orders them. */
   readonly messages: readonly ConversationMessage[];
   /** Total entries in the conversation, not in this page. */
@@ -171,6 +172,7 @@ export function projectHistoryPage(
     read: row.direction === 'out' || row.inbox_state === 'read',
     wire_id: row.wire_id,
     peer_cid: row.peer.id,
+    ...(row.peer_identity === undefined ? {} : { peer_identity: row.peer_identity }),
     receipt: row.direction === 'out' && (row.delivery_state === 'delivered' || row.delivery_state === 'read')
       ? row.delivery_state
       : null,

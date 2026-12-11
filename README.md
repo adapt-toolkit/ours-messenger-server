@@ -33,7 +33,7 @@ and protected credential path supplied by your deployment):
 OURS_DAEMON_URL=http://127.0.0.1:38351 \
 OURS_DAEMON_ID='<daemon-instance-id>' \
 OURS_DAEMON_CREDENTIAL_PATH=/srv/messenger/daemon-token \
-OURS_MESSENGER_IDENTITY='Ada@server' \
+OURS_MESSENGER_IDENTITY=messenger \
 OURS_MESSENGER_PUBLIC_ORIGIN=http://127.0.0.1:8420 \
 node dist/cli.js serve
 ```
@@ -65,12 +65,12 @@ npm run build
 # One-time host setup: daemon lifecycle is separate from API client commands.
 ours-daemon config setup --port 3070 --state-dir /srv/ours
 ours-daemon start
-ours identity create-root --name 'Ada@server'
+ours identity create --name messenger --type application
 
 OURS_MESSENGER_STATE_DIR=/srv/ours-messenger \
   OURS_STATE_DIR=/srv/ours \
   OURS_PORT=3070 \
-  OURS_MESSENGER_IDENTITY='Ada@server' \
+  OURS_MESSENGER_IDENTITY=messenger \
   OURS_MESSENGER_PUBLIC_ORIGIN=http://127.0.0.1:8420 \
   node dist/cli.js serve
 ```
@@ -128,16 +128,13 @@ receipts and cursors; older pages avoid the extra newest-message lookup. Omit th
 for the existing latest-message preview. Contact name/CID resolution is unchanged.
 This opt-in applies to unbound REST pages; resource-bound reads keep their descriptor shape.
 
-Contacts snapshots advertise `capabilities.canonicalPeerReads: 1`. Clients with an
-authoritative CID can opt into `GET /api/peers/:cid/page`, `GET /api/peers/:cid/files`
-and `POST /api/peers/:cid/read`. These paths validate an exact 64-character hexadecimal
-CID and bypass name/contact enumeration, even after contact removal. Passive replies
-include `peer: {kind: "cid", cid}`; page previews are omitted. The read command retains
-the existing mutation-intent checks and consumes only unread wire IDs from that exact CID.
-Messages/files resource descriptors opt in with `addressing: "cid"`; their bound reads
-must use the matching peer path, with no change to legacy descriptor/query matching.
-An older server's missing route must not trigger a legacy read fallback. Existing
-name-based/default routes and send/file/command semantics remain unchanged.
+Contacts include the identity’s actor type, remote name, display label and
+address (`name@<principal CID>`). Several identities can share one Principal.
+Use `GET /api/peers/:cid/:name/page`, `GET /api/peers/:cid/:name/files` and
+`POST /api/peers/:cid/:name/read` when you have an exact address. The response
+includes `peer: {kind: "address", cid, name}`. The read operation consumes
+only that identity’s unread rows. Resource descriptors for these paths take
+`addressing: "address"` and the complete address in `entityId`.
 
 `GET /api/events` is a bounded SSE invalidation stream:
 
@@ -152,7 +149,7 @@ responses in browser storage. Its service worker caches only the application
 shell and static assets for offline launch; all `/api/*` requests bypass it.
 
 The web UI and its same-origin transport adapter now live in the standalone `ours-web` repository. This repository builds only the Messenger backend. To optionally serve a separately built frontend, set `OURS_MESSENGER_WEB_DIR` to its `dist/web` directory; otherwise deploy the API behind the same-origin frontend gateway. The interface
-includes grouped identity-root contacts; contact add, approval, rename and
+supports typed identity contacts; contact add, rename and
 removal; one-time/public invite creation and revocation; public bio editing;
 message and attachment replies; drag/drop/paste and picker uploads with bounded
 progress/error states; per-dialog file and version history; photo/audio/Markdown
@@ -343,15 +340,6 @@ refuses dirty tracked or untracked source. Unknown `/api/*` routes remain JSON
 404 responses. `/mcp` is a
 plain 404 and never falls through to the SPA.
 
-Legacy browser naming maps as follows:
-
-| old name | messenger route / SDK operation |
-| --- | --- |
-| `listPendingInvites` | `GET /api/invites` → `listInvites` |
-| `listContactRoots` | `GET /api/contacts/roots` → `listContacts().roots` |
-| `getProfileName` | `GET /api/identity` → `currentIdentity()` |
-| `introduce` | responder-only `respondToIntroduction`; no initiator operation exists |
-
 ## Verification
 
 ```bash
@@ -469,31 +457,18 @@ The older mock walkthrough and its browser tests describe an earlier design stag
 
 Set `OURS_NOTIFICATIONS_ORIGIN` and a Messenger-scoped `OURS_NOTIFICATIONS_PRODUCER_TOKEN` to forward incoming messages/files to [ours-notifications](https://github.com/adapt-toolkit/ours-notifications). Both settings must be provided together. The canonical watcher durably queues notifications even without a local push binding, freezes projected content before its first HTTP attempt, and retries the same payload after outages/restarts. Keep the Messenger state directory across restarts. When configured, new events use the dedicated service; legacy pending push jobs may finish. Existing standalone push endpoints remain for compatibility.
 
-Workspace enrollment supports optional `preserveProfile: true` on its protected POST endpoint. This skips human profile creation/replacement (including an absent profile); root checks and the signed binding command remain mandatory. The protected enrollment-identity response advertises `preserveProfile: true` so clients can fail closed against older servers. Omitted/false keeps fresh-host account profile setup.
-
-Messenger may run as the Human root or as a permanent identity under it. For the latter, the enrollment-identity response also carries `rootCid`, the root the daemon describes for the bound identity; `POST /api/identity/profile` accepts both. Only a Messenger bound to the root itself signs the workspace binding on `POST /api/workspace/enroll`; for an identity under the root the caller obtains that signature from the root outside Messenger.
+The workspace account service binds hosts through its tunnel setup challenge.
+Messenger exposes its bound identity through `GET /api/identity` and stores
+the profile submitted through `POST /api/identity/profile` under that
+identity’s address.
 
 After successful contact removal, the notification producer durably retires that
 conversation through the notification service's scoped `/api/v1/delete-target`
 route. Pending sends for that contact are removed; cleanup follows any already
 inflight send and retries after service outages or restart. Watch replay confirms
-absence against a complete contacts/pending inventory before dropping an event.
+absence against a complete contact inventory before dropping an event.
 Inventory errors preserve the queue. The gateway and notification service must
 support this producer lifecycle route before source cleanup can be delivered.
-
-Profile-preserving workspace enrollment reuses an already authenticated contact
-with the exact pinned enrollment server CID. This permits a fresh signed account
-challenge after the one-time invitation was used for registration retirement;
-account-side invitation provenance or an exact signed replacement handoff still
-controls proof acceptance.
-
-`POST /api/workspace/unregister` carries the first-party retirement command when
-Messenger already holds the Human root lease. It requires local API/CSRF
-authentication, a permanent root matching `rootCid`, the exact ready enrollment
-server contact, and well-formed workspace/host/nonce identifiers. An optional
-three-field replacement challenge is forwarded unchanged. The account service
-owns retirement authorization and cleanup; this route only sends the signed
-command and acknowledges submission.
 
 Conversation notifications use `/fleet/chats/contacts/:contactId`, escaping the ID once and preserving the matching message anchor. Contact retirement matches canonical contact identity independent of filters and anchors. Deploy the app, notification service, and producers together: old query-based conversation links are intentionally unsupported. Previously frozen delivery URLs replay unchanged for idempotency, and unsupported persisted cleanup URLs remain pending without being sent or blocking canonical cleanup. Contact lifecycle authorization and inventory checks still apply.
 

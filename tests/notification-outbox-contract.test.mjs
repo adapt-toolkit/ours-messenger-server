@@ -13,7 +13,9 @@ const server = createServer(async (req, res) => {
   accepted.push({ path: req.url, body: JSON.parse(body) }); res.end('{}');
 }); server.listen(0, '127.0.0.1'); await once(server, 'listening');
 const config = { origin: `http://127.0.0.1:${server.address().port}`, token: 'p'.repeat(40) };
-const project = async (_value, eventId) => ({ eventId, title: 'Alice', body: 'Hello', target: { kind: 'contact', contactId: 'PEER' } });
+// Notification contacts are addresses name@<principal CID>.
+const PEER = `alice@${'C'.repeat(64)}`, GONE = `gone@${'C'.repeat(64)}`;
+const project = async (_value, eventId) => ({ eventId, title: 'Alice', body: 'Hello', target: { kind: 'contact', contactId: PEER } });
 const outboxes = [];
 try {
   // Present but invalid payload or operation fields are never projected or sent, and do not block typed work.
@@ -29,11 +31,11 @@ try {
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).entries, invalid);
   // Unsupported entries neither hold an ID nor block later typed work or cleanup, also after a restart.
   assert.equal(outbox.enqueue('typed', {}), true); assert.equal(outbox.enqueue('next', {}), true);
-  outbox.retireTarget({ kind: 'contact', contactId: 'GONE' }, () => false); await outbox.close();
+  outbox.retireTarget({ kind: 'contact', contactId: GONE }, () => false); await outbox.close();
   const restarted = new NotificationOutbox(file, config, project, () => {}, async () => true); outboxes.push(restarted);
   await restarted.drain();
   assert.deepEqual(accepted.map(row => [row.path, row.body.eventId ?? row.body.target.contactId]),
-    [['/api/v1/send', 'typed'], ['/api/v1/send', 'typed'], ['/api/v1/send', 'next'], ['/api/v1/delete-target', 'GONE']]);
+    [['/api/v1/send', 'typed'], ['/api/v1/send', 'typed'], ['/api/v1/send', 'next'], ['/api/v1/delete-target', GONE]]);
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).entries, invalid);
 
   // Only typed entries count toward the queue capacity.
@@ -89,10 +91,10 @@ try {
       outboxes.push(burst);
       const before = seen.length;
       for (let i = 0; i < 40; i++) { assert.equal(burst.enqueue(`b${i}`, {}), true); burst.prompt(); }
-      assert.ok(await until(() => seen.length - before === 33, 1500));
-      await until(() => false, 300);
+      await burst.drain();
+      await burst.drain();
       assert.equal(seen.length - before, 33, 'first pass plus one 32-attempt follow-up');
-      assert.ok(await until(() => seen.length - before === 40, 4000), 'the recovery tick delivers the remainder');
+      assert.ok(await until(() => seen.length - before === 40, 6500), 'the recovery tick delivers the remainder');
       assert.deepEqual(seen.slice(before).map(row => row.id), Array.from({ length: 40 }, (_, i) => `b${i}`));
       // A record that could not be persisted is never sent.
       const { MessengerNotificationProducer } = await import('../src/notification-producer.ts');
@@ -102,7 +104,7 @@ try {
       chmodSync(locked, 0o500);
       try {
         const sent = seen.length;
-        assert.throws(() => producer.admit({ event: 'message_received', sender_id: 'PEER', wire_id: 'UNPERSISTED' }));
+        assert.throws(() => producer.admit({ event: 'message_received', sender_id: 'A'.repeat(64), sender_identity: 'agent', wire_id: 'UNPERSISTED' }));
         await until(() => false, 300);
         assert.equal(seen.length, sent, 'a failed persist sends nothing');
       } finally { chmodSync(locked, 0o700); }

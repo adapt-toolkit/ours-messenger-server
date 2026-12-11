@@ -12,8 +12,8 @@ let leaseReleased = false;
 let runtimeClosed = false;
 
 const client = {
-  async chooseIdentity() { return { cid: 'CID-STABLE' }; },
-  async currentIdentity() { return { name: 'Human', cid: 'CID-STABLE', bio: 'fixture' }; },
+  async chooseIdentity() { return { principalCid: 'CID-STABLE' }; },
+  async currentIdentity() { return { name: 'Human', principalCid: 'CID-STABLE', bio: 'fixture' }; },
   async version() { return { version: 'fixture', compat: 3, stateDir: '/operator/daemon' }; },
   async listIncomingMessages() { return []; },
   async listIncomingFiles() { return []; },

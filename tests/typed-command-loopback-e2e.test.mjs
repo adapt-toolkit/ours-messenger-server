@@ -13,13 +13,12 @@ let server;
 try {
   const { OursClient } = daemon.sdk;
   const provision = new OursClient({ ...daemon.clientOptions, leaseToken: 'typed-provision' });
-  const me = await provision.createRootIdentity({
-    name: 'Me', bio: 'messenger', exposeLocal: true, localAutoAccept: true, skipIfRootExists: false,
-  });
+  const me = await provision.createIdentity({
+    name: 'Me', type: 'application', bio: 'messenger', });
   const peer = new OursClient({ ...daemon.clientOptions, leaseToken: 'typed-peer' });
-  const peerIdentity = await peer.createIdentity({
-    name: 'Peer', bio: 'recipient', exposeLocal: true, localAutoAccept: true,
-  });
+  await peer.createPrincipal({ name: 'peer' });
+  const peerIdentity = await peer.createIdentity({ principal: 'peer',
+    name: 'Peer', type: 'agent', bio: 'recipient', });
   let executions = 0;
   await peer.registerCommands([
     {
@@ -27,7 +26,7 @@ try {
       input_schema: { type: 'object', required: ['value'], properties: { value: { type: 'integer' } } },
       handler: async (args, context) => {
         executions++;
-        assert.equal(context.sender_cid, me.info.cid, 'handler authorization context is the authenticated Messenger CID');
+        assert.equal(`${context.sender_identity}@${context.sender_cid}`, me.info.address, 'handler authorization context is the authenticated Messenger CID');
         return { value: args.value * 2 };
       },
     },
@@ -39,8 +38,8 @@ try {
   assert.equal((await peer.listSelfCommands())[0]?.name, 'math.double');
   const invite = await provision.generateInvite({});
   await peer.addContact({ invite: invite.blob });
-  await until('typed peer contact', async () => (await peer.listContacts()).contacts.some((row) => row.container_id === me.info.cid) || undefined);
-  await until('typed Messenger contact', async () => (await provision.listContacts()).contacts.some((row) => row.container_id === peerIdentity.info.cid) || undefined);
+  await until('typed peer contact', async () => (await peer.listContacts()).contacts.some((row) => row.address === me.info.address) || undefined);
+  await until('typed Messenger contact', async () => (await provision.listContacts()).contacts.some((row) => row.address === peerIdentity.info.address) || undefined);
   await provision.releaseLease();
 
   const { start } = await import('../src/server.ts');
@@ -61,14 +60,14 @@ try {
   };
 
   const catalog = await until('recipient command discovery', async () => {
-    const response = await api('GET', `/api/contacts/${peerIdentity.info.cid}/commands`);
+    const response = await api('GET', `/api/contacts/${encodeURIComponent(peerIdentity.info.address)}/commands`);
     return response.status === 200 && response.json.commands.some((row) => row.name === 'math.double') ? response.json : undefined;
   }, 30_000);
-  assert.equal(catalog.recipient_cid, peerIdentity.info.cid, 'REST discovery is bound to the authenticated recipient CID');
+  assert.equal(catalog.recipient_cid, peerIdentity.info.address, 'REST discovery is bound to the authenticated recipient CID');
 
   const invocationId = randomUUID();
   const request = {
-    contact: peerIdentity.info.cid, recipient_cid: peerIdentity.info.cid, command: 'math.double',
+    contact: peerIdentity.info.address, recipient_cid: peerIdentity.info.address, command: 'math.double',
     arguments: { value: 21 }, invocation_id: invocationId, catalog_fingerprint: catalog.fingerprint, confirmed: true,
   };
   const sent = await api('POST', '/api/commands/send', request);
@@ -82,14 +81,15 @@ try {
   });
   assert.equal(executions, 1, 'the real recipient handler executes exactly once');
   const completed = await until('correlated command result history', async () => {
-    const response = await api('GET', `/api/conversations/${peerIdentity.info.cid}/page?limit=50`);
+    const response = await api('GET', `/api/conversations/${encodeURIComponent(peerIdentity.info.address)}/page?limit=50`);
     const command = response.json.messages.find((row) => row.message_kind === 'command');
     const result = response.json.messages.find((row) => row.message_kind === 'command_result');
     return command && result ? { response, command, result } : undefined;
   });
   assert.deepEqual(completed.result.typed, { kind: 'command_result', outcome: { ok: true, result: { value: 42 } } });
   assert.equal(completed.result.reply_to.wire_id, completed.command.wire_id, 'result reply targets the exact outgoing typed command');
-  assert.equal(completed.result.peer_cid, peerIdentity.info.cid, 'result carries the authenticated expected peer CID');
+  assert.equal(completed.result.peer_cid, peerIdentity.info.principalCid);
+  assert.equal(completed.result.peer_identity, peerIdentity.info.name, 'result carries the authenticated peer identity name');
 
   const duplicate = await api('POST', '/api/commands/send', request);
   assert.equal(duplicate.json.deduplicated, true);
@@ -104,13 +104,13 @@ try {
   assert.equal(executions, 1);
 
   const failureSend = await api('POST', '/api/commands/send', {
-    contact: peerIdentity.info.cid, recipient_cid: peerIdentity.info.cid, command: 'always.fail', arguments: {},
+    contact: peerIdentity.info.address, recipient_cid: peerIdentity.info.address, command: 'always.fail', arguments: {},
     invocation_id: randomUUID(), catalog_fingerprint: catalog.fingerprint, confirmed: true,
   });
   assert.equal(failureSend.status, 200);
   await until('recipient refusal/failure result', async () => (await peer.getMessages()).commands_handled === 1 || undefined);
   const failureHistory = await until('failed result history', async () => {
-    const response = await api('GET', `/api/conversations/${peerIdentity.info.cid}/page?limit=50`);
+    const response = await api('GET', `/api/conversations/${encodeURIComponent(peerIdentity.info.address)}/page?limit=50`);
     return response.json.messages.find((row) => row.message_kind === 'command_result'
       && row.reply_to?.wire_id === failureSend.json.wire_id) ?? undefined;
   });
@@ -119,13 +119,13 @@ try {
 
   await server.close(); server = undefined;
   server = await boot(false); base = `http://127.0.0.1:${server.port}`;
-  assert.equal((await api('GET', `/api/contacts/${peerIdentity.info.cid}/commands`)).status, 404, 'rollback disables discovery');
+  assert.equal((await api('GET', `/api/contacts/${encodeURIComponent(peerIdentity.info.address)}/commands`)).status, 404, 'rollback disables discovery');
   assert.equal((await api('POST', '/api/commands/send', request)).status, 404, 'rollback disables typed send');
-  const rolledBackHistory = await api('GET', `/api/conversations/${peerIdentity.info.cid}/page?limit=50`);
+  const rolledBackHistory = await api('GET', `/api/conversations/${encodeURIComponent(peerIdentity.info.address)}/page?limit=50`);
   assert.equal(rolledBackHistory.status, 200);
   assert.ok(rolledBackHistory.json.messages.some((row) => row.message_kind === 'command_result'),
     'rollback preserves typed chronology without registering Messenger handlers');
-  const ordinary = await api('POST', '/api/messages/send', { contact: peerIdentity.info.cid, text: 'ordinary after rollback' });
+  const ordinary = await api('POST', '/api/messages/send', { contact: peerIdentity.info.address, text: 'ordinary after rollback' });
   assert.equal(ordinary.status, 200, 'ordinary text remains available with typed commands disabled');
 
   await peer.releaseLease();

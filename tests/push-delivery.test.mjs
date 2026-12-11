@@ -6,6 +6,8 @@ import webpush from 'web-push';
 import { PushStore } from '../src/push.ts';
 import { projectPushEvent, PushDeliveryQueue } from '../src/push-delivery.ts';
 
+// Senders are principal CIDs; the conversation is the sender's address read from history.
+const CID_A = 'A'.repeat(64), ALICE = `alice@${CID_A}`;
 const stateDir = mkdtempSync(join(tmpdir(), 'messenger-push-delivery-'));
 const vapid = webpush.generateVAPIDKeys();
 const endpoint = 'https://push.example/device';
@@ -45,8 +47,8 @@ try {
     autoStart: false,
   });
 
-  assert.equal(queue.enqueue({ event: 'message_received', sender_id: 'CID-A', sender_name: 'Alice', wire_id: 'WIRE-1' }), true);
-  assert.equal(queue.enqueue({ event: 'message_received', sender_id: 'CID-A', sender_name: 'Alice', wire_id: 'WIRE-1' }), false,
+  assert.equal(queue.enqueue({ event: 'message_received', sender_id: 'A'.repeat(64), sender_identity: 'alice', sender_name: 'Alice', wire_id: 'WIRE-1' }), true);
+  assert.equal(queue.enqueue({ event: 'message_received', sender_id: 'A'.repeat(64), sender_identity: 'alice', sender_name: 'Alice', wire_id: 'WIRE-1' }), false,
     'duplicate authenticated events dedupe by identity:wire:kind');
   await queue.drainDue();
   assert.equal(sends.length, 0, 'projection lag is retained instead of dropped');
@@ -70,7 +72,7 @@ try {
       isForeground: () => true, autoStart: false,
       project: async () => { throw new Error('foreground delivery must be suppressed before projection'); },
     });
-    assert.equal(foregroundQueue.enqueue({ event: 'message_received', sender_id: 'CID-A', wire_id: 'FOREGROUND-1' }), true);
+    assert.equal(foregroundQueue.enqueue({ event: 'message_received', sender_id: 'A'.repeat(64), sender_identity: 'alice', wire_id: 'FOREGROUND-1' }), true);
     assert.equal(foregroundQueue.stats.suppressed, 1);
     assert.equal(foregroundStore.queueStats().pending, 0);
     assert.equal(foregroundStore.queueStats().sent, 1, 'suppression is terminal in the durable dedupe ledger');
@@ -94,7 +96,7 @@ try {
         wire_id: job.wireId, target: {kind:'contact',contactId:job.contactId}, anchor: {kind:'messenger-message',wireId:job.wireId},
       }),
     });
-    assert.equal(multiDeviceQueue.enqueue({ event: 'message_received', sender_id: 'CID-A', wire_id: 'MULTI-1' }), true);
+    assert.equal(multiDeviceQueue.enqueue({ event: 'message_received', sender_id: 'A'.repeat(64), sender_identity: 'alice', wire_id: 'MULTI-1' }), true);
     assert.equal(multiDeviceQueue.stats.suppressed, 1, 'only the foreground browser binding is suppressed');
     await multiDeviceQueue.drainDue();
     assert.deepEqual(deliveredEndpoints, ['https://push.example/phone'], 'background phone still receives push while PC is open');
@@ -108,11 +110,11 @@ try {
     store: reopened, client: {}, identityCid: 'CID-ME', log: { info() {}, warn() {} },
     now: () => now, random: () => 0, project: async () => { throw new Error('sent jobs do not replay'); }, autoStart: false,
   });
-  assert.equal(resumed.enqueue({ event: 'message_received', sender_id: 'CID-A', wire_id: 'WIRE-1' }), false,
+  assert.equal(resumed.enqueue({ event: 'message_received', sender_id: 'A'.repeat(64), sender_identity: 'alice', wire_id: 'WIRE-1' }), false,
     'restart keeps the terminal dedupe ledger');
 
   const pendingWire = 'WIRE-PENDING-RESTART';
-  assert.equal(resumed.enqueue({ event: 'message_received', sender_id: 'CID-A', wire_id: pendingWire }), true);
+  assert.equal(resumed.enqueue({ event: 'message_received', sender_id: 'A'.repeat(64), sender_identity: 'alice', wire_id: pendingWire }), true);
   const restartStore = PushStore.open(stateDir, 'CID-ME', env, { sendNotification: async () => {} });
   const restartQueue = new PushDeliveryQueue({
     store: restartStore, client: {}, identityCid: 'CID-ME', log: { info() {}, warn() {} },
@@ -132,7 +134,7 @@ try {
       store: empty, client: {}, identityCid: 'CID-ME', log: { info() {}, warn() {} }, autoStart: false,
       project: async () => { throw new Error('zero bindings must not project'); },
     });
-    assert.equal(noBindings.enqueue({ event: 'file_received', sender_id: 'CID-A', wire_id: 'FILE-1' }), false,
+    assert.equal(noBindings.enqueue({ event: 'file_received', sender_id: 'A'.repeat(64), sender_identity: 'alice', wire_id: 'FILE-1' }), false,
       'zero bindings short-circuit before projection or durable work');
   } finally {
     rmSync(emptyDir, { recursive: true, force: true });
@@ -161,19 +163,19 @@ try {
     policyStore.ensure({ ...subscription, endpoint: 'https://push.example/dead', preview: 'full' });
     policyStore.ensure({ ...subscription, endpoint: 'https://push.example/bad-device-token', preview: 'full' });
     const rows = [
-      { wire_id: 'FILE-1', from: { id: 'CID-A', name: 'Alice' }, kind: 'file', mime: 'application/pdf', filename: 'report.pdf' },
-      { wire_id: 'PHOTO-1', from: { id: 'CID-A', name: 'Alice' }, kind: 'file', mime: 'image/png', filename: 'photo.png' },
-      { wire_id: 'VOICE-1', from: { id: 'CID-A', name: 'Alice' }, kind: 'voice_message', mime: 'audio/ogg', filename: 'voice.ogg' },
+      { wire_id: 'FILE-1', from: { id: CID_A, name: 'Alice' }, peer_identity: 'alice', kind: 'file', mime: 'application/pdf', filename: 'report.pdf' },
+      { wire_id: 'PHOTO-1', from: { id: CID_A, name: 'Alice' }, peer_identity: 'alice', kind: 'file', mime: 'image/png', filename: 'photo.png' },
+      { wire_id: 'VOICE-1', from: { id: CID_A, name: 'Alice' }, peer_identity: 'alice', kind: 'voice_message', mime: 'audio/ogg', filename: 'voice.ogg' },
     ];
     const policyQueue = new PushDeliveryQueue({
       store: policyStore,
       client: {
         async getHistoryItem({ wire_id }) {
           if (wire_id === 'MESSAGE-1') {
-            return { direction: 'in', wire_id, text: 'full message text', peer: { id: 'CID-A', name: 'Alice' } };
+            return { direction: 'in', wire_id, text: 'full message text', peer: { id: CID_A, name: 'Alice' }, peer_identity: 'alice' };
           }
           return wire_id === 'MESSAGE-ROOM'
-            ? { direction: 'in', wire_id, text: roomBody, peer: { id: 'CID-A', name: roomIdentity } }
+            ? { direction: 'in', wire_id, text: roomBody, peer: { id: CID_A, name: roomIdentity }, peer_identity: 'cowork:release-2' }
             : null;
         },
         async getFileInfo({ wire_id }) {
@@ -183,11 +185,11 @@ try {
       },
       identityCid: 'CID-ME', log: { info() {}, warn() {} }, now: () => now, random: () => 0, autoStart: false,
     });
-    policyQueue.enqueue({ event: 'message_received', sender_id: 'CID-A', sender_name: 'Alice', wire_id: 'MESSAGE-1' });
-    policyQueue.enqueue({ event: 'message_received', sender_id: 'CID-A', sender_name: roomIdentity, wire_id: 'MESSAGE-ROOM' });
-    policyQueue.enqueue({ event: 'file_received', sender_id: 'CID-A', sender_name: 'Alice', wire_id: 'FILE-1' });
-    policyQueue.enqueue({ event: 'file_received', sender_id: 'CID-A', sender_name: 'Alice', wire_id: 'PHOTO-1' });
-    policyQueue.enqueue({ event: 'file_received', sender_id: 'CID-A', sender_name: 'Alice', wire_id: 'VOICE-1' });
+    policyQueue.enqueue({ event: 'message_received', sender_id: CID_A, sender_identity: 'alice', sender_name: 'Alice', wire_id: 'MESSAGE-1' });
+    policyQueue.enqueue({ event: 'message_received', sender_id: CID_A, sender_identity: 'cowork:release-2', sender_name: roomIdentity, wire_id: 'MESSAGE-ROOM' });
+    policyQueue.enqueue({ event: 'file_received', sender_id: CID_A, sender_identity: 'alice', sender_name: 'Alice', wire_id: 'FILE-1' });
+    policyQueue.enqueue({ event: 'file_received', sender_id: CID_A, sender_identity: 'alice', sender_name: 'Alice', wire_id: 'PHOTO-1' });
+    policyQueue.enqueue({ event: 'file_received', sender_id: CID_A, sender_identity: 'alice', sender_name: 'Alice', wire_id: 'VOICE-1' });
     await policyQueue.drainDue();
     const full = delivered.filter((row) => row.endpoint.endsWith('/full')).map((row) => row.event);
     assert.deepEqual(full.map((event) => event.kind).sort(), ['file', 'message', 'message', 'photo', 'voice'],
@@ -199,9 +201,9 @@ try {
     assert.equal(roomPush.body, 'Builder · Room deploy is green', 'durable push renders the shared room preview, never raw JSON');
     assert.ok(!JSON.stringify(roomPush).includes(roomIdentity), 'durable push leaks no generated room identity label');
     assert.ok(!JSON.stringify(roomPush).includes('CID-AUTHOR-MUST-NOT-RENDER'), 'durable push preserves room anonymity');
-    assert.ok(full.every((event) => event.contact_id === 'CID-A' && event.wire_id),
-      'every payload preserves authenticated CID and wire correlation');
-    assert.ok(full.every((event) => event.target?.kind === 'contact' && event.target.contactId === 'CID-A' && event.anchor?.kind === 'messenger-message' && event.anchor.wireId === event.wire_id && !('url' in event)),
+    assert.ok(full.every((event) => event.contact_id === ALICE || event.contact_id === `cowork:release-2@${CID_A}` && event.wire_id),
+      'every payload names the authenticated sender address and wire correlation');
+    assert.ok(full.every((event) => event.target?.kind === 'contact' && event.target.contactId === event.contact_id && event.anchor?.kind === 'messenger-message' && event.anchor.wireId === event.wire_id && !('url' in event)),
       'every notification carries raw contact and message identity without a frontend URL');
     const privatePayloads = delivered.filter((row) => row.endpoint.endsWith('/private')).map((row) => row.event);
     assert.ok(privatePayloads.every((event) => event.title === 'ours messenger'
@@ -218,5 +220,8 @@ try {
 
 console.log('push-delivery OK — projection retry, transient backoff, dedupe, restart, and zero-binding short-circuit');
 
-const raw = await projectPushEvent({ getHistoryItem: async ({wire_id}) => ({wire_id,direction:'in',text:'Raw identity',peer:{id:'raw:%contact',name:'Peer'}}) }, {kind:'message',contactId:'raw:%contact',wireId:'raw/%wire#message'});
-assert.deepEqual(raw.target,{kind:'contact',contactId:'raw:%contact'});assert.deepEqual(raw.anchor,{kind:'messenger-message',wireId:'raw/%wire#message'});assert.equal('url' in raw,false);
+const raw = await projectPushEvent({ getHistoryItem: async ({wire_id}) => ({wire_id,direction:'in',text:'Raw identity',peer:{id:CID_A.toLowerCase(),name:'Peer'},peer_identity:'raw:%name'}) }, {kind:'message',contactId:`raw:%name@${CID_A}`,wireId:'raw/%wire#message'});
+assert.deepEqual(raw.target,{kind:'contact',contactId:`raw:%name@${CID_A}`});
+// A history row from another principal, or without the remote identity, never projects.
+await assert.rejects(projectPushEvent({ getHistoryItem: async ({wire_id}) => ({wire_id,direction:'in',text:'x',peer:{id:'B'.repeat(64),name:'Peer'},peer_identity:'bob'}) }, {kind:'message',contactId:`alice@${CID_A}`,wireId:'w'}), /not ready/);
+await assert.rejects(projectPushEvent({ getHistoryItem: async ({wire_id}) => ({wire_id,direction:'in',text:'x',peer:{id:CID_A,name:'Peer'}}) }, {kind:'message',contactId:`alice@${CID_A}`,wireId:'w'}), /not ready/);assert.deepEqual(raw.anchor,{kind:'messenger-message',wireId:'raw/%wire#message'});assert.equal('url' in raw,false);

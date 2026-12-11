@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { JsonValue } from '@ours.network/sdk';
 
 export type InvocationStatus = 'indeterminate' | 'accepted' | 'pending' | 'failed';
 export interface InvocationRecord {
   readonly invocation_id: string;
-  readonly recipient_cid: string;
+  readonly recipient_cid: string; // the recipient ADDRESS name@<principal CID> (field name kept for clients)
   readonly payload_fingerprint: string;
   readonly command: string;
   readonly catalog_fingerprint: string;
@@ -104,7 +104,6 @@ export class CommandInvocationStore {
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
     const temp = `${this.file}.${process.pid}.tmp`;
     writeFileSync(temp, JSON.stringify(this.state), { mode: 0o600 });
-    chmodSync(temp, 0o600);
     renameSync(temp, this.file);
   }
 }
@@ -112,6 +111,6 @@ export class CommandInvocationStore {
 export function statusFor(delivery: string, wireId: string | null): InvocationStatus {
   if (delivery === 'refused') return 'failed';
   if (delivery === 'migrating' || delivery === 'deferred') return 'pending';
-  if (wireId && (delivery === 'e2e' || delivery === 'sent' || delivery === 'introduced')) return 'accepted';
+  if (wireId && (delivery === 'e2e' || delivery === 'sent')) return 'accepted';
   return 'indeterminate';
 }

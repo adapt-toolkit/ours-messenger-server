@@ -20,12 +20,16 @@ import { readHumanProfile, writeHumanProfile, workspaceProfile } from './workspa
 //     listManagedRoots, disableMonitoring belong to the browser-node surface being
 //     dismantled. Porting them would carry the thing this repo exists to end.
 //
-//   * `a2a_notifications` IN ITS ENTIRETY — handout ledger, token issue/rotate/
-//     revoke, five hooks. It existed so a browser node could hand tokens to a
-//     third-party notifier. This server IS the notifier.
+//   * NO EMBEDDED NOTIFICATION-TOKEN MODULE. Pushes reach devices through this
+//     server's own WebPush queue or the standalone Notifications HTTP service.
+//
+//   * NO HIERARCHY, LOCAL CONTACT BOOK, INTRODUCTIONS OR WORKSPACE PROOF. A peer is
+//     an address `name@<principal CID>`; workspaces are bound by the host and the
+//     App without an Ours contact.
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { HistoryFile, OursClient, OursError } from '@ours.network/sdk';
+import { contactPeer, formatAddress, parseAddress, peer as peerOf, samePeer, type PeerAddress } from './peer-address.js';
 import { ConversationPageError, DEFAULT_PAGE_LIMIT, projectHistoryPage } from './conversation.js';
 import type { PushStore } from './push.js';
 import { mediaResponsePolicy } from './media-response.js';
@@ -63,8 +67,12 @@ export interface ApiDeps {
   readonly buildInfo: BuildInfo;
   readonly watcherStats: () => Record<string, number>;
   readonly events: MessengerEventBus;
+  /** The bound identity's principal CID (shared by every identity of its principal). */
   readonly identityCid: string;
-  readonly retireContactNotifications?: (cid: string) => void;
+  /** The bound identity's address `name@<principal CID>`: the key of its Messenger state. */
+  readonly identityKey: string;
+  /** Retire one contact's notifications by its address. */
+  readonly retireContactNotifications?: (address: string) => void;
   readonly commandInvocations?: CommandInvocationStore;
   /** External agents' statuses (typed `ours.status.*` commands); absent when typed commands are disabled. */
   readonly statuses?: StatusService;
@@ -79,7 +87,7 @@ function resourceService(deps: ApiDeps): ResourceConnections {
   let service = resourceConnections.get(deps);
   if (!service) {
     service = new ResourceConnections({ client: deps.runtime.client, identity: deps.config.identity,
-      identityCid: deps.identityCid, stateDir: deps.config.stateDir,
+      identityCid: deps.identityCid, identityKey: deps.identityKey, stateDir: deps.config.stateDir,
       project: (descriptor, signal, source) => projectResourceView(deps, descriptor, signal, source) });
     resourceConnections.set(deps, service);
   }
@@ -91,7 +99,7 @@ function invocationStore(deps: ApiDeps): CommandInvocationStore {
   if (deps.commandInvocations) return deps.commandInvocations;
   let store = invocationStores.get(deps);
   if (!store) {
-    store = CommandInvocationStore.open(deps.config.stateDir, deps.identityCid);
+    store = CommandInvocationStore.open(deps.config.stateDir, deps.identityKey);
     invocationStores.set(deps, store);
   }
   return store;
@@ -131,13 +139,6 @@ function optStr(body: Record<string, unknown>, key: string): string | undefined 
   return v;
 }
 
-function optBool(body: Record<string, unknown>, key: string): boolean | undefined {
-  const v = body[key];
-  if (v === undefined || v === null) return undefined;
-  if (typeof v !== 'boolean') throw bad(`${key}, when present, must be a boolean`);
-  return v;
-}
-
 function filename(body: Record<string, unknown>): string {
   const value = str(body, 'filename').normalize('NFC');
   if (value.length > 255 || /[\u0000-\u001f\u007f/\\]/.test(value) || value === '.' || value === '..') {
@@ -174,31 +175,6 @@ function outcomeKind(value: unknown): string | undefined {
   const kind = (value as Record<string, unknown>).kind;
   return typeof kind === 'string' ? kind : undefined;
 }
-
-/**
- * A SEND THAT RODE A CONTACT INTRODUCTION IS NOT A FAILED SEND.
- *
- * `sendMessage` to an identity this one has no contact edge with cannot use the
- * ordinary send transaction — there is no edge to send over. The SDK connects on
- * the way past and carries the text INSIDE the introduction, and reports
- * `{ kind: 'introduced' }`. The message arrives. What it does not get is a wire
- * id, because the introduction carries no slot for one, and everything keyed by a
- * wire id is therefore permanently unavailable for that one message: it is absent
- * from the sender's own conversation history, and no delivered or read receipt can
- * ever name it.
- *
- * THIS ROUTE USED TO THROW ON THE MISSING WIRE ID, which answered a successful
- * send with HTTP 500 and made the client render "the message was not delivered"
- * over a message the peer had already received — the surface asserting a
- * falsehood about a delivered message. The outcome is now reported for what it
- * is: delivered, and untracked. The client keeps the message on screen, does not
- * wait for a canonical row that will never appear, and does not invent a receipt
- * it cannot have.
- *
- * A missing wire id on any OTHER outcome kind is still a fault and still throws:
- * those paths promise a tracked send and a silent downgrade would hide it.
- */
-const INTRODUCED = 'introduced';
 
 async function readJsonBody(req: IncomingMessage, maxBytes = MAX_HTTP_BODY_BYTES): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
@@ -298,27 +274,15 @@ function inlineBase64(body: Record<string, unknown>): string {
   return value;
 }
 
-/**
- * The person on this host: the Human root itself, or a permanent identity the daemon describes as a role
- * under a root. Temporary identities and identities without a described root are neither.
- */
-function humanIdentity(value: unknown): { rootCid?: string } | undefined {
-  if (value === null || typeof value !== 'object') return undefined;
-  const identity = value as Record<string, unknown>;
-  if (identity.temporary !== false || typeof identity.cid !== 'string') return undefined;
-  if (identity.isRoot === true) return {};
-  const rootCid = identity.rootCid;
-  if (identity.isRoot !== false || identity.described !== true || typeof identity.roleId !== 'string' || !identity.roleId
-      || typeof rootCid !== 'string' || !/^[a-f0-9]{64}$/i.test(rootCid) || rootCid.toLowerCase() === identity.cid.toLowerCase()) return undefined;
-  return { rootCid };
-}
-
 function publicIdentity(value: unknown): Readonly<Record<string, string>> {
   if (value === null || typeof value !== 'object') return {};
   const identity = value as Record<string, unknown>;
   const out: Record<string, string> = {};
-  if (typeof identity.cid === 'string') out.cid = identity.cid;
+  if (typeof identity.principalCid === 'string') out.principalCid = identity.principalCid;
+  if (typeof identity.principal === 'string') out.principal = identity.principal;
   if (typeof identity.name === 'string') out.name = identity.name;
+  if (typeof identity.principalCid === 'string' && typeof identity.name === 'string') out.address = `${identity.name}@${identity.principalCid}`;
+  if (typeof identity.type === 'string') out.type = identity.type;
   if (typeof identity.bio === 'string') out.bio = identity.bio;
   return out;
 }
@@ -345,38 +309,56 @@ function publicFetchedFiles(value: unknown): Readonly<Record<string, unknown>> {
   };
 }
 
-/** Preserve the SDK contact name and add the label presentation surfaces should render. */
+/** Preserve the SDK contact row and add its address and the label presentation surfaces should render. */
 export function presentContacts(value: Awaited<ReturnType<OursClient['listContacts']>>) {
   return {
-    ...value,
-    capabilities: { canonicalPeerReads: 1 as const },
-    contacts: value.contacts.map((contact) => ({
-      ...contact,
-      display_name: contactDisplayName(contact.name) as string,
+    contacts: value.contacts.map(({ name, remote, principalCid, type, address }) => ({
+      name, remote, principalCid, type, address, display_name: contactDisplayName(name) as string,
     })),
-    pending: value.pending.map((contact) => ({
-      ...contact,
-      display_name: contactDisplayName(contact.name) as string,
-    })),
+    origins: value.origins,
   };
 }
 
-async function resolveContact(client: OursClient, contact: string): Promise<{
-  readonly cid: string;
+interface ResolvedPeer extends PeerAddress {
+  readonly address: string;
   readonly announcedName: string;
-}> {
-  const contacts = await client.listContacts();
-  const row = contacts.contacts.find((item) => item.container_id === contact || item.name === contact);
-  return { cid: row?.container_id ?? contact, announcedName: row?.name ?? contact };
+}
+
+/**
+ * Resolve a browser `contact` to exactly one contact row: its address `name@<principal CID>`, its
+ * display name. An explicit address can also address retained history or a local identity without
+ * a contact row.
+ */
+async function resolveContact(client: OursClient, contact: string): Promise<ResolvedPeer> {
+  const rows = (await client.listContacts()).contacts.flatMap((row) => {
+    const address = contactPeer(row);
+    return address ? [{ address, display: row.name }] : [];
+  });
+  const exact = parseAddress(contact);
+  const matches = exact ? rows.filter((row) => samePeer(row.address, exact))
+    : rows.filter((row) => row.display === contact);
+  if (matches.length > 1) throw new HttpError(409, 'contact is ambiguous; use its address name@<principal CID>');
+  if (matches.length === 0) {
+    if (exact) return { ...exact, address: formatAddress(exact), announcedName: exact.name };
+    throw new HttpError(404, 'no such contact');
+  }
+  const [row] = matches;
+  return { ...row.address, address: formatAddress(row.address), announcedName: row.address.name };
 }
 
 type CanonicalPeer = NonNullable<import('./conversation.js').ConversationPage['peer']>;
-function canonicalPeer(cid: string): CanonicalPeer {
-  if (!/^[a-f0-9]{64}$/i.test(cid)) throw bad('peer CID must be exactly 64 hexadecimal characters');
-  return { kind: 'cid', cid };
+function canonicalPeer(cid: string, name: string): CanonicalPeer {
+  const address = peerOf(cid, name);
+  if (!address) throw bad('peer must be a 64-hex principal CID and an identity name');
+  return { kind: 'address', cid: address.cid, name: address.name };
+}
+function canonicalPeerAddress(value: string): CanonicalPeer {
+  const address = parseAddress(value);
+  if (!address) throw bad('peer must be an address name@<principal CID>');
+  return { kind: 'address', cid: address.cid, name: address.name };
 }
 
-/** Explicit CID callers never consult the mutable name/alias directory. */
+/** Explicit address callers never consult the mutable display-name directory. */
 async function projectConversationPage(client: OursClient, contact: string, query: URLSearchParams, pin?: CanonicalPeer) {
   if (pin && [...query.keys()].some(key => !['before', 'limit', 'preview'].includes(key) || query.getAll(key).length !== 1))
     throw bad('invalid peer page query');
@@ -390,12 +372,13 @@ async function projectConversationPage(client: OursClient, contact: string, quer
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
     throw new ConversationPageError(`limit must be an integer in 1..200, got ${String(rawLimit)}`);
   }
-  const peer = pin ? { cid: pin.cid, announcedName: '' } : await resolveContact(client, contact);
+  const peer = pin ? { cid: pin.cid, name: pin.name, announcedName: pin.name } : await resolveContact(client, contact);
   const before = beforeSequence(query.get('before') ?? undefined);
+  const selector = { peer_cid: peer.cid, peer_identity: peer.name };
   const [history, summary, newest] = await Promise.all([
-    client.listHistory({ peer_cid: peer.cid, before_seq: before, limit }),
-    client.getHistorySummary({ peer_cid: peer.cid }),
-    before === undefined || omitPreview ? Promise.resolve(null) : client.listHistory({ peer_cid: peer.cid, limit: 1 }),
+    client.listHistory({ ...selector, before_seq: before, limit }),
+    client.getHistorySummary(selector),
+    before === undefined || omitPreview ? Promise.resolve(null) : client.listHistory({ ...selector, limit: 1 }),
   ]);
   const projected = projectHistoryPage(contact, history, summary, {
     announcedContact: peer.announcedName, ...(omitPreview ? { preview: false as const } : {}),
@@ -406,8 +389,8 @@ async function projectConversationPage(client: OursClient, contact: string, quer
   };
 }
 
-async function markPeerRead(client: OursClient, contact: string, cid: string) {
-  const unread = (await client.listIncomingMessages()).filter((row) => row.from.id === cid);
+async function markPeerRead(client: OursClient, contact: string, address: PeerAddress) {
+  const unread = (await client.listIncomingMessages()).filter((row) => samePeer(peerOf(row.from.id, row.peer_identity), address));
   let marked = 0;
   for (let offset = 0; offset < unread.length; offset += 200) {
     const wireIds = unread.slice(offset, offset + 200).map((row) => row.wire_id);
@@ -427,13 +410,13 @@ function beforeSequence(raw: string | undefined): number | undefined {
   return value;
 }
 
-async function listAllFiles(client: OursClient, peerCid: string, signal?: AbortSignal, identity?: { cid: string; name: string }): Promise<HistoryFile[]> {
+async function listAllFiles(client: OursClient, address: PeerAddress, signal?: AbortSignal, identity?: { cid: string; name: string }): Promise<HistoryFile[]> {
   const files: HistoryFile[] = [];
   let bytes = 0;
   let before: number | undefined;
   for (;;) {
     signal?.throwIfAborted();
-    const page = await client.listFiles({ peer_cid: peerCid, before_seq: before, limit: 200 });
+    const page = await client.listFiles({ peer_cid: address.cid, peer_identity: address.name, before_seq: before, limit: 200 });
     signal?.throwIfAborted();
     if (signal) {
       bytes += Buffer.byteLength(JSON.stringify(page.items.map(row => publicMediaRecord(row, identity!, 1))));
@@ -458,9 +441,10 @@ function publicMediaRecord(
     : row.mime.toLowerCase().split(';', 1)[0].trim().startsWith('image/') ? 'photo' : 'file';
   return {
     wire_id: row.wire_id,
-    contact_id: row.peer.id,
+    contact_id: row.peer.address,
+    contact_identity: row.peer_identity,
     dir: row.direction,
-    sender_id: inbound ? row.peer.id : identity.cid,
+    sender_id: inbound ? row.peer.address : formatAddress(identity),
     sender_name: inbound ? row.peer.name : identity.name,
     filename: row.filename,
     logical_name: row.filename.normalize('NFC').toLocaleLowerCase('en-US'),
@@ -568,7 +552,7 @@ async function serveEvents(req: IncomingMessage, res: ServerResponse, deps: ApiD
   heartbeat.unref?.();
 
   try {
-    if (!sendHint({ type: 'sync_required', reason: 'connected' }, deps.identityCid)) {
+    if (!sendHint({ type: 'sync_required', reason: 'connected' }, deps.identityKey)) {
       await waitForDrain();
     }
     while (!closed) {
@@ -590,17 +574,17 @@ async function serveEvents(req: IncomingMessage, res: ServerResponse, deps: ApiD
   }
 }
 
-async function projectIdentityResource(client: OursClient, deps: ApiDeps) { return ({...publicIdentity(await client.currentIdentity()),humanProfile:readHumanProfile(deps.config.stateDir,deps.identityCid)}); }
+async function projectIdentityResource(client: OursClient, deps: ApiDeps) { return ({...publicIdentity(await client.currentIdentity()),humanProfile:readHumanProfile(deps.config.stateDir,deps.identityKey)}); }
 
 async function projectCommandResource(client: OursClient, deps: ApiDeps, params: Record<string, string>) {
   if (deps.config.typedCommands === false) throw new HttpError(404, 'Typed commands are disabled');
   const peer = await resolveContact(client, params.contact);
-  return projectCatalog(peer.cid, await client.listContactCommands({ contact: peer.cid }));
+  return projectCatalog(peer.address, await client.listContactCommands({ contact: peer.address }));
 }
 
 async function projectFilesResource(client: OursClient, deps: ApiDeps, params: Record<string, string>, signal?: AbortSignal, pin?: CanonicalPeer) {
-  const peer = pin ? { cid: pin.cid } : await resolveContact(client, params.contact);
-  const files = (await listAllFiles(client, peer.cid, signal, { cid: deps.identityCid, name: deps.config.identity })).reverse();
+  const peer = pin ?? await resolveContact(client, params.contact);
+  const files = (await listAllFiles(client, peer, signal, { cid: deps.identityCid, name: deps.config.identity })).reverse();
   const versions = new Map<string, number>();
   return {
     contact: params.contact,
@@ -626,14 +610,14 @@ export async function projectResourceView(deps: ApiDeps, input: ResourceDescript
     case 'contacts': return presentContacts(await client.listContacts());
     case 'identity': return projectIdentityResource(client, deps);
     case 'files': return projectFilesResource(client, deps, { contact: descriptor.entityId! }, signal,
-      descriptor.addressing === 'cid' ? canonicalPeer(descriptor.entityId!) : undefined);
+      descriptor.addressing === 'address' ? canonicalPeerAddress(descriptor.entityId!) : undefined);
     case 'commands': return projectCommandResource(client, deps, { contact: descriptor.entityId! });
     case 'activity': return projectActivity(client, signal, source);
     case 'statuses': return listFeed(statusService(deps).store, { kind: 'global' }, { limit: FEED_PAGE_MAX });
     case 'messages': {
-      const pin = descriptor.addressing === 'cid' ? canonicalPeer(descriptor.entityId!) : undefined;
-      const peer = pin ? { cid: pin.cid, announcedName: '' } : await resolveContact(client, descriptor.entityId!);
-      const page = await projectMessageWindow(client, peer.cid, peer.announcedName, descriptor.window!, signal, pin ? { preview: false } : {});
+      const pin = descriptor.addressing === 'address' ? canonicalPeerAddress(descriptor.entityId!) : undefined;
+      const peer = pin ? { cid: pin.cid, name: pin.name, announcedName: pin.name } : await resolveContact(client, descriptor.entityId!);
+      const page = await projectMessageWindow(client, peer, peer.announcedName, descriptor.window!, signal, pin ? { preview: false } : {});
       return { ...page, contact: descriptor.entityId!, ...(pin ? { peer: pin } : {}) };
     }
   }
@@ -702,11 +686,7 @@ const ROUTES: Record<string, Handler> = {
       reply_to_sentence: reply?.sentence,
     });
     const wireId = outcomeWireId(result);
-    if (!wireId) {
-      if (outcomeKind(result) !== INTRODUCED) throw new Error('SDK sendMessage returned no wire id');
-      // No wire id to record a reply reference against, and none is coming.
-      return { wire_id: null, delivery: INTRODUCED };
-    }
+    if (!wireId) throw new Error('SDK sendMessage returned no wire id');
     return { wire_id: wireId, delivery: 'tracked' };
   },
 
@@ -776,7 +756,7 @@ const ROUTES: Record<string, Handler> = {
     if (deps.config.typedCommands === false) throw new HttpError(404, 'Typed commands are disabled');
     const peer = await resolveContact(client, str(body, 'contact'));
     const expectedRecipient = str(body, 'recipient_cid');
-    if (expectedRecipient !== peer.cid) throw new HttpError(409, 'Recipient changed; refresh commands');
+    if (expectedRecipient !== peer.address) throw new HttpError(409, 'Recipient changed; refresh commands');
     const command = str(body, 'command');
     const invocationId = str(body, 'invocation_id');
     const fingerprint = str(body, 'catalog_fingerprint');
@@ -788,12 +768,12 @@ const ROUTES: Record<string, Handler> = {
     try { requireBoundedJson(body.arguments, 'arguments'); }
     catch { throw bad('arguments must be bounded valid JSON'); }
     const payloadFingerprint = invocationFingerprint({
-      recipient_cid: peer.cid, command, arguments: body.arguments, catalog_fingerprint: fingerprint,
+      recipient_cid: peer.address, command, arguments: body.arguments, catalog_fingerprint: fingerprint,
     });
     const store = invocationStore(deps);
     try {
       const existing = store.find({
-        invocation_id: invocationId, recipient_cid: peer.cid, payload_fingerprint: payloadFingerprint,
+        invocation_id: invocationId, recipient_cid: peer.address, payload_fingerprint: payloadFingerprint,
       });
       if (existing) return { ...existing, deduplicated: true };
     } catch (error) {
@@ -802,14 +782,14 @@ const ROUTES: Record<string, Handler> = {
       }
       throw error;
     }
-    const current = projectCatalog(peer.cid, await client.listContactCommands({ contact: peer.cid }));
+    const current = projectCatalog(peer.address, await client.listContactCommands({ contact: peer.address }));
     if (current.fingerprint !== fingerprint || !current.commands.some((entry) => entry.name === command)) {
       throw new HttpError(409, 'Command catalog changed; refresh before sending');
     }
     let reservation;
     try {
       reservation = store.begin({
-        invocation_id: invocationId, recipient_cid: peer.cid, payload_fingerprint: payloadFingerprint,
+        invocation_id: invocationId, recipient_cid: peer.address, payload_fingerprint: payloadFingerprint,
         command, catalog_fingerprint: current.fingerprint,
       });
     } catch (error) {
@@ -822,7 +802,7 @@ const ROUTES: Record<string, Handler> = {
       throw error;
     }
     if (!reservation.fresh) return { ...reservation.record, deduplicated: true };
-    const result = await client.sendCommand({ contact: peer.cid, command, arguments: body.arguments });
+    const result = await client.sendCommand({ contact: peer.address, command, arguments: body.arguments });
     const completed = store.complete(invocationId, {
       wire_id: outcomeWireId(result) ?? null,
       delivery: outcomeKind(result) ?? 'unknown',
@@ -853,9 +833,10 @@ const ROUTES: Record<string, Handler> = {
   // ---- conversations: THE NON-CONSUMING READ PATH --------------------------
   'GET /api/conversations/:contact': async ({ client, params }) => {
     const peer = await resolveContact(client, params.contact);
-    const history = await client.listHistory({ peer_cid: peer.cid, limit: 200 });
+    const selector = { peer_cid: peer.cid, peer_identity: peer.name };
+    const history = await client.listHistory({ ...selector, limit: 200 });
     return {
-      messages: projectHistoryPage(params.contact, history, await client.getHistorySummary({ peer_cid: peer.cid }), {
+      messages: projectHistoryPage(params.contact, history, await client.getHistorySummary(selector), {
         announcedContact: peer.announcedName,
       }).messages,
     };
@@ -864,14 +845,23 @@ const ROUTES: Record<string, Handler> = {
   'GET /api/conversations/:contact/page': async ({ client, params, query }) =>
     projectConversationPage(client, params.contact, query),
 
-  // Distinct strict paths fail before mutation on an older service; never alias-fallback.
-  'GET /api/peers/:cid/page': async ({ client, params, query }) =>
-    projectConversationPage(client, params.cid, query, canonicalPeer(params.cid)),
-  'GET /api/peers/:cid/files': async ({ client, deps, params }) =>
-    projectFilesResource(client, deps, { contact: params.cid }, undefined, canonicalPeer(params.cid)),
-  'POST /api/peers/:cid/read': async ({ client, params }) => {
-    const peer = canonicalPeer(params.cid);
-    return { ...await markPeerRead(client, peer.cid, peer.cid), peer };
+  // A peer is an address: principal CID plus identity name. Distinct strict paths fail before
+  // mutation on an older service; never alias-fallback.
+  'GET /api/peers/:cid/:name': async ({ client, params, query }) => {
+    const peer = canonicalPeer(params.cid, params.name);
+    return projectConversationPage(client, formatAddress(peer), query, peer);
+  },
+  'GET /api/peers/:cid/:name/page': async ({ client, params, query }) => {
+    const peer = canonicalPeer(params.cid, params.name);
+    return projectConversationPage(client, formatAddress(peer), query, peer);
+  },
+  'GET /api/peers/:cid/:name/files': async ({ client, deps, params }) => {
+    const peer = canonicalPeer(params.cid, params.name);
+    return projectFilesResource(client, deps, { contact: formatAddress(peer) }, undefined, peer);
+  },
+  'POST /api/peers/:cid/:name/read': async ({ client, params }) => {
+    const peer = canonicalPeer(params.cid, params.name);
+    return { ...await markPeerRead(client, formatAddress(peer), peer), peer };
   },
 
   'GET /api/conversations/:contact/receipts': async ({ client, params }) => {
@@ -879,7 +869,7 @@ const ROUTES: Record<string, Handler> = {
     const receipts: Record<string, 'delivered' | 'read'> = {};
     let before: number | undefined;
     for (;;) {
-      const page = await client.listHistory({ peer_cid: peer.cid, direction: 'out', before_seq: before, limit: 200 });
+      const page = await client.listHistory({ peer_cid: peer.cid, peer_identity: peer.name, direction: 'out', before_seq: before, limit: 200 });
       for (const row of page.items) {
         if (row.delivery_state === 'delivered' || row.delivery_state === 'read') {
           receipts[row.wire_id] = row.delivery_state;
@@ -894,7 +884,7 @@ const ROUTES: Record<string, Handler> = {
   // THE HUMAN READ EVENT. The only thing in this server that emits a read receipt.
   'POST /api/conversations/:contact/read': async ({ client, params }) => {
     const peer = await resolveContact(client, params.contact);
-    return markPeerRead(client, params.contact, peer.cid);
+    return markPeerRead(client, params.contact, peer);
   },
 
   // The non-consuming inbox summary. Metadata only — it does NOT hand over bodies
@@ -913,16 +903,12 @@ const ROUTES: Record<string, Handler> = {
     return resourceService(deps).activity(lifetime.signal);
   },
 
-  // The old browser surface called this `listContactRoots`. It is not a separate
-  // operation: roots ride along on the contacts view.
-  'GET /api/contacts/roots': async ({ client }) => ({ roots: (await client.listContacts()).roots }),
-
   'POST /api/contacts/add': async ({ client, body }) =>
     client.addContact({ invite: str(body, 'invite'), name: optStr(body, 'name') }),
 
   'POST /api/contacts/remove': async ({ client, body, deps }) => {
     const contact = str(body, 'contact');
-    const canonical = deps.retireContactNotifications ? (await resolveContact(client, contact)).cid : contact;
+    const canonical = deps.retireContactNotifications ? (await resolveContact(client, contact)).address : contact;
     const result = await client.removeContact({ contact: canonical });
     deps.retireContactNotifications?.(canonical);
     return result;
@@ -930,19 +916,6 @@ const ROUTES: Record<string, Handler> = {
 
   'POST /api/contacts/rename': async ({ client, body }) =>
     client.renameContact({ contact: str(body, 'contact'), name: str(body, 'name') }),
-
-  'GET /api/contacts/local-book': async ({ client }) => client.listLocalContactBook(),
-
-  'POST /api/contacts/local-book/policy': async ({ client, body }) =>
-    client.setLocalBookPolicy({ expose: optBool(body, 'expose'), auto_accept: optBool(body, 'auto_accept') }),
-
-  // The RESPONDER side of an introduction. There is no initiator-side `introduce`
-  // anywhere in the SDK or the daemon — see README, "Surface mapping".
-  'POST /api/contacts/introductions': async ({ client, body }) => {
-    const action = str(body, 'action');
-    if (action !== 'approve' && action !== 'reject') throw bad("action must be 'approve' or 'reject'");
-    return client.respondToIntroduction({ contact: str(body, 'contact'), action });
-  },
 
   // ---- invites -------------------------------------------------------------
   'POST /api/invites': async ({ client, body }) => {
@@ -964,75 +937,9 @@ const ROUTES: Record<string, Handler> = {
   // field on this result.
   'GET /api/identity': async ({ client, deps }) => projectIdentityResource(client, deps),
 
-  'POST /api/identity/profile': async ({ client,deps,body }) => {
-    if(!humanIdentity(await client.currentIdentity()))throw bad('Human profile requires the Human root or a permanent identity under it');
+  'POST /api/identity/profile': async ({ deps,body }) => {
     let profile;try{profile=workspaceProfile(body);}catch{throw bad('Profile requires printable text up to 100 characters');}
-    return writeHumanProfile(deps.config.stateDir,deps.identityCid,profile);
-  },
-
-  // Who the person is on this host. A Messenger that runs as the Human root can sign the workspace proof
-  // itself; one that runs as the person's own identity under that root names the root the daemon describes
-  // for it, and the proof is then signed by that root outside Messenger.
-  'GET /api/workspace/enrollment-identity': async ({client}) => {
-    const identity=await client.currentIdentity(),human=humanIdentity(identity);
-    if(!human)throw bad('Workspace proof requires the bound Human root or a permanent identity under it');
-    return human.rootCid===undefined?{cid:identity.cid,preserveProfile:true,optionalWorkspaceProfileV1:true}:{cid:identity.cid,rootCid:human.rootCid,preserveProfile:true,optionalWorkspaceProfileV1:true};
-  },
-  // First-party setup operation: daemon signs the command using this bound root.
-  'POST /api/workspace/unregister': async ({ client,body }) => {
-    const identity=await client.currentIdentity();
-    if(!identity.isRoot || identity.temporary)throw bad('Workspace retirement requires the bound Human root');
-    const rootCid=str(body,'rootCid').toUpperCase(),serverCid=str(body,'serverCid').toUpperCase();
-    if(!/^[A-F0-9]{64}$/.test(rootCid) || !/^[A-F0-9]{64}$/.test(serverCid) || identity.cid.toUpperCase()!==rootCid)throw bad('Workspace retirement identity mismatch');
-    const command:Record<string,string|number|Record<string,string>>={type:'ours.app.unregister-workspace.v1'};
-    for(const key of ['workspaceId','hostWorkspaceId','operationNonce']) {
-      const value=str(body,key);if(!/^[A-Za-z0-9_-]{43}$/.test(value))throw bad('Invalid workspace retirement');command[key]=value;
-    }
-    if(body.operationExpiresAt!==undefined) {
-      if(!Number.isSafeInteger(body.operationExpiresAt) || Number(body.operationExpiresAt)<=0 || Number(body.operationExpiresAt)>Date.now()+86400000)throw bad('Invalid retirement deadline');
-      command.operationExpiresAt=Number(body.operationExpiresAt);
-    }
-    if(body.replacement!==undefined) {
-      const replacement=body.replacement as Record<string,unknown>;
-      if(!replacement || typeof replacement!=='object' || Object.keys(replacement).length!==3
-        || !['workspaceId','accountId','nonce'].every(key=>typeof replacement[key]==='string' && /^[A-Za-z0-9_-]{43}$/.test(replacement[key] as string)))throw bad('Invalid replacement challenge');
-      command.replacement=Object.fromEntries(['workspaceId','accountId','nonce'].map(key=>[key,replacement[key] as string]));
-    }
-    if(!(await client.listContacts()).contacts.some(contact=>contact.container_id.toUpperCase()===serverCid))throw bad('Original enrollment contact is not ready');
-    const outcome=await client.sendCommand({contact:serverCid,command:'unregister-workspace',arguments:command});
-    if(!('sent' in outcome) || !outcome.sent)throw bad('Workspace retirement was not sent');
-    return {submitted:true,rootCid:identity.cid};
-  },
-
-  'POST /api/workspace/enroll': async ({ client,deps,body }) => {
-    const identity=await client.currentIdentity();
-    if(!identity.isRoot || identity.temporary)throw bad('Workspace proof requires the bound Human root');
-    const serverCid=str(body,'serverCid').toUpperCase();
-    if(!/^[A-F0-9]{64}$/.test(serverCid) || !/^[A-Za-z0-9_-]{43}$/.test(str(body,'hostWorkspaceId')))throw bad('Invalid workspace proof');
-    const challenge=body.challenge as Record<string,unknown>;
-    if(!challenge || !['nonce','workspaceId','accountId'].every(k=>typeof challenge[k]==='string' && /^[A-Za-z0-9_-]{43}$/.test(String(challenge[k]))) || !Number.isFinite(challenge.expiresAt) || Number(challenge.expiresAt)<=Date.now() || Number(challenge.expiresAt)>Date.now()+16*60000)throw bad('Workspace challenge expired or invalid');
-    const preserveProfile=optBool(body,'preserveProfile')===true;
-    let humanProfile;
-    if(!preserveProfile)try{humanProfile=workspaceProfile(body);}catch{throw bad('Name and Surname require printable text up to 100 characters');}
-    const invitation=str(body,'invitation');if(invitation.length>8192)throw bad('Workspace invitation too large');
-    if(humanProfile)writeHumanProfile(deps.config.stateDir,deps.identityCid,humanProfile);
-    // A retained authenticated peer can carry another signed challenge. The
-    // one-time invitation may already have been used by registration retirement.
-    const connected=preserveProfile && (await client.listContacts()).contacts.some(contact=>contact.container_id.toUpperCase()===serverCid);
-    if(!connected) {
-      const peer=await client.addContact({invite:invitation});
-      if(peer.cid.toUpperCase()!==serverCid)throw bad('Enrollment server identity mismatch');
-    }
-    const contactDeadline=Date.now()+10000;
-    while(!(await client.listContacts()).contacts.some(contact=>contact.container_id.toUpperCase()===serverCid)) {
-      if(Date.now()>=contactDeadline)throw bad('Enrollment contact is not ready; obtain a fresh setup payload before retrying');
-      await new Promise(resolve=>setTimeout(resolve,100));
-    }
-    const argumentsValue={type:'ours.app.bind-workspace.v1',accountId:String(challenge.accountId),workspaceId:String(challenge.workspaceId),nonce:String(challenge.nonce),hostWorkspaceId:String(body.hostWorkspaceId)};
-    const outcome=await client.sendCommand({contact:serverCid,command:'bind-workspace',arguments:argumentsValue});
-    if(!('sent' in outcome) || !outcome.sent)throw bad('Workspace proof was not sent');
-    const invite=await client.generateInvite({mode:'public'});
-    return {submitted:true,rootCid:identity.cid,ownerInvite:invite.blob};
+    return writeHumanProfile(deps.config.stateDir,deps.identityKey,profile);
   },
 
   'GET /api/identities': async ({ client }) => client.listIdentities(),
@@ -1214,7 +1121,7 @@ const ROUTES: Record<string, Handler> = {
     try {
       const current = await within(client.currentIdentity(), deps.healthTimeoutMs ?? 1_500);
       const identity = publicIdentity(current);
-      if (identity.cid !== deps.identityCid) throw new Error('bound identity mismatch');
+      if (identity.address !== deps.identityKey) throw new Error('bound identity mismatch');
       const pushQueue = deps.push.queueStats();
       if (pushQueue.healthy === false) {
         sendJson(res, 503, {
@@ -1285,8 +1192,8 @@ export async function serveApi(req: IncomingMessage, res: ServerResponse, deps: 
       const [connectionId, viewId, epoch, baselineId] = resourceHeaders.map(values => values[0]);
       const baseline = await resourceService(deps).bound(connectionId, viewId, Number(epoch), baselineId);
       const descriptor = baseline.descriptor;
-      const route = descriptor.addressing === 'cid'
-        ? descriptor.resource === 'files' ? 'GET /api/peers/:cid/files' : 'GET /api/peers/:cid/page'
+      const route = descriptor.addressing === 'address'
+        ? descriptor.resource === 'files' ? 'GET /api/peers/:cid/:name/files' : 'GET /api/peers/:cid/:name/page'
         : descriptor.resource === 'contacts' ? 'GET /api/contacts'
         : descriptor.resource === 'activity' ? 'GET /api/activity'
         : descriptor.resource === 'statuses' ? 'GET /api/statuses'
@@ -1295,7 +1202,10 @@ export async function serveApi(req: IncomingMessage, res: ServerResponse, deps: 
             : descriptor.resource === 'files' ? 'GET /api/conversations/:contact/files' : 'GET /api/conversations/:contact/page';
       const allowedQuery = descriptor.resource === 'messages' && [...url.searchParams.keys()].every(key => key === 'limit')
         && (!url.searchParams.has('limit') || (url.searchParams.getAll('limit').length === 1 && Number(url.searchParams.get('limit')) === descriptor.window!.limit));
-      if (hit.key !== route || (descriptor.entityId !== undefined && descriptor.entityId !== (hit.params.cid ?? hit.params.contact))
+      const peerParam = hit.params.cid === undefined ? undefined : peerOf(hit.params.cid, hit.params.name);
+      if (hit.params.cid !== undefined && !peerParam) throw bad('invalid peer address');
+      const entity = hit.params.cid === undefined ? hit.params.contact : peerParam ? formatAddress(peerParam) : undefined;
+      if (hit.key !== route || (descriptor.entityId !== undefined && descriptor.entityId !== entity)
           || (url.searchParams.size > 0 && !allowedQuery)) throw new ResourceBindingError(409, 'resource read descriptor mismatch');
       res.setHeader('X-Resource-Connection', connectionId);
       res.setHeader('X-Resource-View', viewId);

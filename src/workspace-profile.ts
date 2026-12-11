@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 export interface HumanProfile { fullName:string|null; name:string|null; surname:string|null }
 export interface HumanProfileInput { fullName?:unknown; name?:unknown; surname?:unknown }
 const profileObservers = new Map<string, Set<() => void>>();
@@ -23,10 +23,12 @@ export function workspaceProfile(value:HumanProfileInput):HumanProfile {
   return {fullName:optional(value.fullName),name:optional(value.name),surname:optional(value.surname)};
 }
 export function profileName(value:unknown):string {if(typeof value!=='string' || !value.trim() || value.length>100 || /[\x00-\x1f\x7f]/.test(value))throw Error('Name and Surname require printable text');return value.trim();}
-function path(dir:string,cid:string){if(!/^[a-f0-9]{64}$/i.test(cid))throw Error('Invalid identity');return join(dir,'human-'+cid.toLowerCase()+'.json');}
+// Profiles are keyed by the bound identity's address `name@<principal CID>` (several identities share one CID).
+const validKey=(key:string)=>typeof key==='string' && /^.+@[A-Fa-f0-9]{64}$/s.test(key) && key.length<=256;
+function path(dir:string,key:string){if(!validKey(key))throw Error('Invalid identity');return join(dir,'human-'+createHash('sha256').update(key).digest('hex')+'.json');}
 // Profile files and their directory must be regular, unlinked and owned by this user. Permission bits
 // are not validated; new files are still created 0600 in a 0700 directory.
-export function readHumanProfile(dir:string,cid:string):HumanProfile|undefined {if(!/^[a-f0-9]{64}$/i.test(cid))return;const file=path(dir,cid);if(!existsSync(file))return;const stat=lstatSync(file);if(!stat.isFile() || stat.isSymbolicLink() || stat.nlink!==1 || stat.uid!==process.getuid?.())throw Error('Regular owned profile path required');const row=JSON.parse(readFileSync(file,'utf8'));return workspaceProfile(row);}
+export function readHumanProfile(dir:string,cid:string):HumanProfile|undefined {if(!validKey(cid))return;const file=path(dir,cid);if(!existsSync(file))return;const stat=lstatSync(file);if(!stat.isFile() || stat.isSymbolicLink() || stat.nlink!==1 || stat.uid!==process.getuid?.())throw Error('Regular owned profile path required');const row=JSON.parse(readFileSync(file,'utf8'));return workspaceProfile(row);}
 export function writeHumanProfile(dir:string,cid:string,value:HumanProfileInput):HumanProfile {
   const row=workspaceProfile(value);mkdirSync(dir,{recursive:true,mode:0o700});
   const directory=lstatSync(dir);if(!directory.isDirectory() || directory.isSymbolicLink() || directory.uid!==process.getuid?.())throw Error('Owned profile directory required');

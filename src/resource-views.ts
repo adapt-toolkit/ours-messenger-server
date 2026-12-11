@@ -1,3 +1,4 @@
+import { formatAddress, parseAddress, type PeerAddress } from './peer-address.js';
 import { projectHistoryPage, type ConversationPage, type ConversationMessage } from './conversation.js';
 import type { HistoryMessage, IdentityResourcePosition, OursClient } from '@ours.network/sdk';
 
@@ -87,7 +88,8 @@ export interface ResourceDescriptor {
   readonly viewId: string;
   readonly resource: 'contacts' | 'identity' | 'messages' | 'files' | 'commands' | 'activity' | 'statuses';
   readonly entityId?: string;
-  readonly addressing?: 'cid';
+  /** `address`: entityId is an exact peer address `name@<principal CID>`, never a display name. */
+  readonly addressing?: 'address';
   readonly window?: { readonly limit: number; readonly retainedPages: number; readonly oldestSequence?: number };
 }
 /** Canonical supported read shapes only. Entity names remain data, never paths. */
@@ -101,8 +103,8 @@ export function canonicalResourceDescriptor(value: unknown): ResourceDescriptor 
   const resource = row.resource as ResourceDescriptor['resource'];
   const scoped = ['messages', 'files', 'commands'].includes(resource);
   if (scoped ? typeof row.entityId !== 'string' || !row.entityId : row.entityId !== undefined) return invalid();
-  if (row.addressing !== undefined && (row.addressing !== 'cid'
-      || !['messages', 'files'].includes(resource) || !/^[a-f0-9]{64}$/i.test(String(row.entityId)))) return invalid();
+  if (row.addressing !== undefined && (row.addressing !== 'address'
+      || !['messages', 'files'].includes(resource) || !parseAddress(row.entityId))) return invalid();
   if (resource !== 'messages' && row.window !== undefined) return invalid();
   let window: ResourceDescriptor['window'];
   if (resource === 'messages') {
@@ -116,8 +118,10 @@ export function canonicalResourceDescriptor(value: unknown): ResourceDescriptor 
     window = { limit: w.limit as number, retainedPages: w.retainedPages as number,
       ...(w.oldestSequence === undefined ? {} : { oldestSequence: w.oldestSequence as number }) };
   }
-  return { viewId: row.viewId, resource, ...(scoped ? { entityId: row.entityId as string } : {}),
-    ...(row.addressing === 'cid' ? { addressing: 'cid' as const } : {}), ...(window ? { window } : {}) };
+  // An address entity is kept in canonical form (upper-case principal CID).
+  const entityId = row.addressing === 'address' ? formatAddress(parseAddress(row.entityId)!) : row.entityId as string;
+  return { viewId: row.viewId, resource, ...(scoped ? { entityId } : {}),
+    ...(row.addressing === 'address' ? { addressing: 'address' as const } : {}), ...(window ? { window } : {}) };
 }
 
 export type ContactActivity = { readonly at: string } | { readonly unavailable: true };
@@ -152,19 +156,20 @@ export interface MessageResourceDelta {
  * Explicit oldestSequence keeps loaded history live as new arrivals grow it. */
 export async function projectMessageWindow(
   client: Pick<OursClient, 'listHistory' | 'getHistorySummary'>,
-  contact: string,
+  peer: PeerAddress,
   announcedContact: string,
   window: NonNullable<ResourceDescriptor['window']>,
   signal: AbortSignal,
   options: { readonly preview?: false } = {},
 ): Promise<MessageResourceSnapshot> {
+  const contact = formatAddress(peer), selector = { peer_cid: peer.cid, peer_identity: peer.name };
   let before: number | undefined;
   const rows: HistoryMessage[] = [];
   let next: number | null = null;
   let totalBytes = 0;
   for (let pageIndex = 0; ; pageIndex++) {
     signal.throwIfAborted();
-    const page = await client.listHistory({ peer_cid: contact, before_seq: before, limit: window.limit });
+    const page = await client.listHistory({ ...selector, before_seq: before, limit: window.limit });
     signal.throwIfAborted();
     if (page.next_cursor !== null && (!Number.isSafeInteger(page.next_cursor)
         || (before !== undefined && page.next_cursor >= before))) throw new Error('invalid history continuation');
@@ -186,7 +191,7 @@ export async function projectMessageWindow(
   }
   const ids = new Set(rows.map(row => row.wire_id));
   if (ids.has('') || ids.size !== rows.length) throw new Error('message view lacks stable IDs');
-  const summary = await client.getHistorySummary({ peer_cid: contact });
+  const summary = await client.getHistorySummary(selector);
   signal.throwIfAborted();
   return { ...projectHistoryPage(contact, { items: rows, next_cursor: next }, summary, { announcedContact, ...options }),
     oldestSequence: rows.at(-1)?.seq ?? window.oldestSequence ?? null };

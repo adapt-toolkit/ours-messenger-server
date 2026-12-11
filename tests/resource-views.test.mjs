@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, chmodSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import * as profiles from '../src/workspace-profile.ts';
 
 // Missing post-rename publication, publication on failed writes, and observer
 // exception propagation would each break this real-filesystem contract.
 assert.equal(typeof profiles.subscribeHumanProfile, 'function', 'Human profile exposes committed observation');
 const dir = mkdtempSync(join(tmpdir(), 'resource-profile-'));
-const cid = 'a'.repeat(64), other = 'b'.repeat(64);
+const cid = `messenger@${'A'.repeat(64)}`, other = `other@${'A'.repeat(64)}`;
 const observed = [];
 const signal = new AbortController();
 try {
@@ -22,14 +23,15 @@ try {
   // 0644/0664 profile files are read and replaced; type, symlink and owner checks remain.
   for (const [dirMode, fileMode] of [[0o755, 0o644], [0o775, 0o664]]) {
     chmodSync(dir, dirMode);
-    chmodSync(join(dir, `human-${cid}.json`), fileMode);
+    chmodSync(join(dir, `human-${createHash('sha256').update(cid).digest('hex')}.json`), fileMode);
     assert.deepEqual(profiles.readHumanProfile(dir, cid), { fullName: null, name: observed.length === 1 ? 'Committed' : 'Readable', surname: null });
     profiles.writeHumanProfile(dir, cid, { name: 'Readable' });
     assert.deepEqual(profiles.readHumanProfile(dir, cid), { fullName: null, name: 'Readable', surname: null });
   }
   assert.equal(observed.length, 3, 'each committed write publishes');
-  symlinkSync(join(dir, `human-${other}.json`), join(dir, `human-${'c'.repeat(64)}.json`));
-  assert.throws(() => profiles.readHumanProfile(dir, 'c'.repeat(64)), /profile path/, 'a symlinked profile is still refused');
+  const linked = `linked@${'C'.repeat(64)}`, file = (key) => join(dir, `human-${createHash('sha256').update(key).digest('hex')}.json`);
+  symlinkSync(file(other), file(linked));
+  assert.throws(() => profiles.readHumanProfile(dir, linked), /profile path/, 'a symlinked profile is still refused');
   chmodSync(dir, 0o700);
   signal.abort();
   profiles.writeHumanProfile(dir, cid, { name: 'Disposed' });
@@ -120,21 +122,22 @@ console.log('resource-views: arrivals, window departures and older tombstones pa
 const api = await import('../src/api.ts');
 assert.equal(typeof api.projectResourceView, 'function', 'resource delivery uses existing canonical route serializers');
 const projectionDir = mkdtempSync(join(tmpdir(), 'resource-projection-'));
+const D = 'D'.repeat(64), PEER = { cid: D, name: 'peer' }, PEER_ROW = { name: 'Peer', remote: 'peer', principalCid: D, type: 'agent', address: `peer@${D}` };
 try {
  profiles.writeHumanProfile(projectionDir, cid, { name: 'Human' });
  const deps = { runtime: { client: { ...historyClient,
-  listContacts: async () => ({ contacts: [{ name: 'Peer', container_id: 'peer', extra: 'retained' }], pending: [], roots: [] }),
-  currentIdentity: async () => ({ cid, name: 'Human identity', bio: 'Bio', secret: 'never' }),
+  listContacts: async () => ({ contacts: [PEER_ROW], origins: {} }),
+  currentIdentity: async () => ({ principalCid: 'A'.repeat(64), name: 'Human identity', type: 'application', bio: 'Bio', secret: 'never' }),
   listFiles: async () => ({ items: [], next_cursor: null }),
- } }, config: { stateDir: projectionDir, identity: 'Human' }, identityCid: cid };
+ } }, config: { stateDir: projectionDir, identity: 'Human' }, identityCid: 'A'.repeat(64), identityKey: cid };
  const projectedIdentity = await api.projectResourceView(deps, { viewId: 'self', resource: 'identity' }, active.signal);
- assert.deepEqual(projectedIdentity, { cid, name: 'Human identity', bio: 'Bio', humanProfile: { fullName: null, name: 'Human', surname: null } });
+ assert.deepEqual(projectedIdentity, { principalCid: 'A'.repeat(64), name: 'Human identity', address: `Human identity@${'A'.repeat(64)}`, type: 'application', bio: 'Bio', humanProfile: { fullName: null, name: 'Human', surname: null } });
  const contacts = await api.projectResourceView(deps, { viewId: 'contacts', resource: 'contacts' }, active.signal);
  assert.equal(contacts.contacts[0].display_name, 'Peer');
- assert.equal(contacts.contacts[0].extra, 'retained');
- const files = await api.projectResourceView(deps, { viewId: 'files', resource: 'files', entityId: 'peer' }, active.signal);
- assert.deepEqual(files, { contact: 'peer', files: [] });
- const messages = await api.projectResourceView(deps, { viewId: 'messages', resource: 'messages', entityId: 'peer', window: { limit: 2, retainedPages: 1 } }, active.signal);
+ assert.deepEqual([contacts.contacts[0].principalCid, contacts.contacts[0].type, contacts.contacts[0].address], [D, 'agent', `peer@${D}`]);
+ const files = await api.projectResourceView(deps, { viewId: 'files', resource: 'files', entityId: PEER_ROW.address, addressing: 'address' }, active.signal);
+ assert.deepEqual(files, { contact: PEER_ROW.address, peer: { kind: 'address', ...PEER }, files: [] });
+ const messages = await api.projectResourceView(deps, { viewId: 'messages', resource: 'messages', entityId: PEER_ROW.address, addressing: 'address', window: { limit: 2, retainedPages: 1 } }, active.signal);
  assert.deepEqual(messages.messages.map(row => row.wire_id), ['W5', 'W6']);
  assert.equal(messages.unread, 5);
 } finally { rmSync(projectionDir, { recursive: true, force: true }); }
@@ -151,12 +154,12 @@ console.log('resource-views: retirement fences abort-ignoring projection reads p
 
 const largeText='x'.repeat(9*1024*1024);
 const largeHistory={...historyClient,async listHistory(){return {items:[historyRows[2],{...historyRows[0],text:largeText,body:largeText}],next_cursor:null};}};
-const largeWindow=await resources.projectMessageWindow(largeHistory,'peer','Peer',{limit:50,retainedPages:1},active.signal);
+const largeWindow=await resources.projectMessageWindow(largeHistory,PEER,'Peer',{limit:50,retainedPages:1},active.signal);
 assert.equal(largeWindow.messages[0].text.length,9*1024*1024,'assembly budget measures canonical payload, not duplicated internal body/text fields');
-await assert.rejects(resources.projectMessageWindow({...historyClient,async listHistory(){return {items:[{...historyRows[0],wire_id:''}],next_cursor:null};}},'peer','Peer',{limit:50,retainedPages:1},active.signal),/stable IDs/);
+await assert.rejects(resources.projectMessageWindow({...historyClient,async listHistory(){return {items:[{...historyRows[0],wire_id:''}],next_cursor:null};}},PEER,'Peer',{limit:50,retainedPages:1},active.signal),/stable IDs/);
 let filePages=0;
 await assert.rejects(api.projectResourceView({runtime:{client:{
- async listContacts(){return {contacts:[],pending:[],roots:[]};},
+ async listContacts(){return {contacts:[PEER_ROW],pending:[]};},
  async listFiles(){filePages++;return {items:[{seq:4-filePages,wire_id:`F${filePages}`,peer:{id:'peer',name:'Peer'},direction:'in',filename:'x'.repeat(9*1024*1024),mime:'text/plain',byte_length:1,sha256:'hash',date:'date',kind:'file',inbox_state:'unread',reply_to:null}],next_cursor:filePages<3?4-filePages:null};},
-}},config:{identity:'Human'},identityCid:cid},{viewId:'files',resource:'files',entityId:'peer'},active.signal),/assembly limit/);
+}},config:{identity:'Human'},identityCid:'A'.repeat(64),identityKey:cid},{viewId:'files',resource:'files',entityId:'Peer'},active.signal),/assembly limit/);
 assert.equal(filePages,1,'one oversized canonical file record aborts before unbounded further pages');
