@@ -78,11 +78,11 @@ try {
   [{viewId:'contacts',resource:'contacts'},'/api/contacts'],
   [{viewId:'messages',resource:'messages',entityId:contact.address,addressing:'address',window:{limit:50,retainedPages:1}},`/api/peers/${contact.principalCid}/${encodeURIComponent(contact.remote)}/page?limit=50`],
   [{viewId:'files',resource:'files',entityId:contact.address,addressing:'address'},`/api/peers/${contact.principalCid}/${encodeURIComponent(contact.remote)}/files`],
-  [{viewId:'commands',resource:'commands',entityId:contact.address,addressing:'address'},`/api/contacts/${encodeURIComponent(contact.address)}/commands`],
+  [{viewId:'commands',resource:'commands',entityId:contact.address},`/api/contacts/${encodeURIComponent(contact.address)}/commands`],
  ];
  for(const [descriptor,path] of views) {
   const control=await fetch(base+'/api/resource-subscriptions',{method:'POST',headers,body:JSON.stringify({connectionId:connection.connectionId,viewId:descriptor.viewId,subscriptionEpoch:1,descriptor})});
-  assert.equal(control.status,200);const registered=await control.json();
+  assert.equal(control.status,200,`resource registration: ${descriptor.viewId}`);const registered=await control.json();
   const initial=await fetch(base+path,{headers:{'X-Resource-Connection':connection.connectionId,'X-Resource-View':descriptor.viewId,'X-Resource-Epoch':'1','X-Resource-Baseline':registered.baselineId}});
   assert.equal(initial.status,200);await initial.json();initialGETs++;
  }
@@ -142,7 +142,7 @@ try {
  await daemon.close();closed=true;
  const health=await untilFrame('upstream loss',frame=>frame.data.kind==='health'&&frame.data.payload?.healthy===false);
  assert.equal(health.data.payload.reason,'upstream_unavailable');
- console.log(JSON.stringify({result:'resource-daemon PASS',initialGETs,dataEventFollowupGETs,healthyPeriodicGETs,commandRequests,commitToFrameMs,idleCanonicalReads:canonicalReads-idleCanonicalBefore,idlePositionReads:positionReads-idlePositionBefore,source:'reviewed SDK built daemon; unchanged published MUFL packet qualified in1A'}));
+ console.log(JSON.stringify({result:'resource-daemon PASS',initialGETs,dataEventFollowupGETs,healthyPeriodicGETs,commandRequests,commitToFrameMs,idleCanonicalReads:canonicalReads-idleCanonicalBefore,idlePositionReads:positionReads-idlePositionBefore,source:'locally built Principal SDK daemon and packet'}));
 } finally {
  abort.abort();await reader?.cancel().catch(()=>{});
  if(http){http.closeAllConnections();await new Promise(resolve=>http.close(resolve));}
