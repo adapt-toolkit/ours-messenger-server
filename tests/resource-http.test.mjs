@@ -25,16 +25,16 @@ const client = {
   } finally { stopped = true; resolveStopped(); }
  },
  async resourcePosition() { return { protocolVersion: 1, producerGeneration: 'source', position }; },
- async listContacts() { return { contacts: [{ container_id: 'peer', name: 'peer' }] }; },
+ async listContacts() { return { contacts: [{ principalCid: 'D'.repeat(64), remote: 'peer', name: 'peer' }] }; },
  async listHistory() { return { items: [], next_cursor: null }; },
  async listFiles() { return { items: [], next_cursor: null }; },
  async getHistorySummary() { return { total: 0, unread: 0 }; },
  async currentIdentity() {
   if (race) { race = false; position++; wake({protocolVersion:1,producerGeneration:'source',position,kind:'committed'}); }
-  return { cid: identityCid, name: `Name${position}`, bio: 'Bio' };
+  return { principalCid: identityCid, name: `Name${position}`, bio: 'Bio' };
  },
 };
-const deps = { runtime: { client }, config: { stateDir, publicOrigin: 'http://localhost', identity: 'bound' }, identityCid, events: new MessengerEventBus() };
+const deps = { runtime: { client }, config: { stateDir, publicOrigin: 'http://localhost', identity: 'bound' }, identityCid, identityKey: `bound@${identityCid}`, events: new MessengerEventBus() };
 let controlEntered, controlClosed, heldControlBinding;
 const server = createServer((req,res) => {
  // Hold this response at the actual HTTP writer after the route handler has
@@ -84,7 +84,7 @@ try {
  let update = await frame();
  assert.equal(update.data.kind,'snapshot'); assert.equal(update.data.payload.name,'Name1');
  assert.equal(update.data.source.position,1,'complete changed data certifies its source without redundant coverage');
- writeHumanProfile(stateDir,identityCid,{name:'Local profile'});
+ writeHumanProfile(stateDir,deps.identityKey,{name:'Local profile'});
  update = await frame(); assert.equal(update.data.payload.humanProfile.name,'Local profile');
  race=true;
  const replacementResponse=await fetch(base+'/api/resource-subscriptions',{method:'POST',headers,body:JSON.stringify({...registration,subscriptionEpoch:2})});
@@ -122,10 +122,12 @@ try {
   'unbound preview opt-in must not loosen the resource descriptor contract');
  await fetch(base+'/api/resource-subscriptions', {method:'DELETE',headers,body:JSON.stringify({connectionId,viewId:'messages',subscriptionEpoch:1})});
  // Strict descriptors bind only to strict paths, and legacy views cannot impersonate them.
- const pin='B'.repeat(64);
- for (const resource of ['messages','files']) for (const addressing of ['cid', undefined]) {
+ // A strict peer is an address; its path is /api/peers/<principal CID>/<identity name>/.
+ const pinCid='B'.repeat(64), pinAddress=`peer@${pinCid}`;
+ for (const resource of ['messages','files']) for (const addressing of ['address', undefined]) {
   const viewId=(addressing ? 'strict-peer-' : 'legacy-peer-')+resource;
-  const descriptor={viewId,resource,entityId:pin,...(resource==='messages' ? {window:{limit:50,retainedPages:1}} : {}),
+  const pin=addressing ? `${pinCid}/peer` : pinAddress;
+  const descriptor={viewId,resource,entityId:pinAddress,...(resource==='messages' ? {window:{limit:50,retainedPages:1}} : {}),
    ...(addressing ? {addressing} : {})};
   const installed=await fetch(base+'/api/resource-subscriptions',{method:'POST',headers,
    body:JSON.stringify({connectionId,viewId,subscriptionEpoch:1,descriptor})});
@@ -137,9 +139,9 @@ try {
   const tail=resource==='messages' ? 'page?limit=50' : 'files';
   const read=await fetch(`${base}/api/${selected}/${pin}/${tail}`,{headers:bound});
   assert.equal(read.status,200);
-  assert.deepEqual((await read.json()).peer,addressing ? {kind:'cid',cid:pin} : undefined);
-  assert.equal((await fetch(`${base}/api/${other}/${pin}/${tail}`,{headers:bound})).status,409);
-  assert.equal((await fetch(`${base}/api/${selected}/${'C'.repeat(64)}/${tail}`,{headers:bound})).status,409);
+  assert.deepEqual((await read.json()).peer,addressing ? {kind:'address',cid:pinCid,name:'peer'} : undefined);
+  assert.equal((await fetch(`${base}/api/${other}/${addressing ? pinAddress : `${pinCid}/peer`}/${tail}`,{headers:bound})).status,409);
+  assert.equal((await fetch(`${base}/api/${selected}/${addressing ? `${pinCid}/bot` : `bot@${pinCid}`}/${tail}`,{headers:bound})).status,409);
   assert.equal((await fetch(`${base}/api/${selected}/${pin}/${tail}${resource==='messages' ? '&' : '?'}preview=none`,{headers:bound})).status,409);
   await fetch(base+'/api/resource-subscriptions',{method:'DELETE',headers,
    body:JSON.stringify({connectionId,viewId,subscriptionEpoch:1})});

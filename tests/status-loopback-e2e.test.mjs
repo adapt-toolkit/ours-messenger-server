@@ -15,19 +15,20 @@ let server;
 try {
   const { OursClient } = daemon.sdk;
   const provision = new OursClient({ ...daemon.clientOptions, leaseToken: 'status-provision' });
-  const me = await provision.createRootIdentity({
-    name: 'Me', bio: 'messenger', exposeLocal: true, localAutoAccept: true, skipIfRootExists: false,
-  });
+  const me = await provision.createIdentity({
+    name: 'Me', type: 'application', bio: 'messenger', });
   const agent = new OursClient({ ...daemon.clientOptions, leaseToken: 'status-agent' });
-  const agentIdentity = await agent.createIdentity({ name: 'Builder', bio: 'external agent', exposeLocal: true, localAutoAccept: true });
+  await agent.createPrincipal({ name: 'agent' });
+  const agentIdentity = await agent.createIdentity({ principal: 'agent', name: 'Builder', type: 'agent', bio: 'external agent', });
   const plain = new OursClient({ ...daemon.clientOptions, leaseToken: 'status-plain' });
-  const plainIdentity = await plain.createIdentity({ name: 'Plain', bio: 'agent without an answer handler', exposeLocal: true, localAutoAccept: true });
+  await plain.createPrincipal({ name: 'plain' });
+  const plainIdentity = await plain.createIdentity({ principal: 'plain', name: 'Plain', type: 'agent', bio: 'agent without an answer handler', });
   const answers = [];
   await agent.registerCommands([{
     name: 'ours.status.answer', description: 'Receive the Owner\'s answer',
     input_schema: { type: 'object' },
     handler: async (args, context) => {
-      assert.equal(context.sender_cid, me.info.cid, 'the answer comes from the Owner identity');
+      assert.equal(`${context.sender_identity}@${context.sender_cid}`, me.info.address, 'the answer comes from the Owner identity');
       answers.push(args); return { received: true };
     },
   }]);
@@ -36,8 +37,8 @@ try {
     await client.addContact({ invite: invite.blob });
   }
   await until('Messenger contacts', async () => {
-    const rows = (await provision.listContacts()).contacts.map(row => row.container_id);
-    return rows.includes(agentIdentity.info.cid) && rows.includes(plainIdentity.info.cid) || undefined;
+    const rows = (await provision.listContacts()).contacts.map(row => row.address);
+    return rows.includes(agentIdentity.info.address) && rows.includes(plainIdentity.info.address) || undefined;
   });
   await provision.releaseLease();
 
@@ -55,7 +56,7 @@ try {
 
   // The Owner identity advertises the status commands to its contacts.
   await until('status commands advertised', async () =>
-    (await agent.listContactCommands({ contact: me.info.cid })).some(row => row.name === 'ours.status.publish') || undefined, 30_000);
+    (await agent.listContactCommands({ contact: me.info.address })).some(row => row.name === 'ours.status.publish') || undefined, 30_000);
 
   const question = { kind: 'question', title: 'Ship the release?', body: 'All checks are green.',
     interaction: { mode: 'single', options: [{ id: 'yes', label: 'Ship it' }, { id: 'no', label: 'Hold' }] } };
@@ -63,7 +64,7 @@ try {
     const page = await client.getMessages();
     return page.command_results.find(row => row.reply_to?.wire_id === wire) ?? undefined;
   }, 30_000);
-  const sent = await agent.sendCommand({ contact: me.info.cid, command: 'ours.status.publish', arguments: question });
+  const sent = await agent.sendCommand({ contact: me.info.address, command: 'ours.status.publish', arguments: question });
   const result = await resultFor(agent, sent.wireId);
   const outcome = JSON.parse(result.body);
   assert.equal(outcome.ok, true); assert.match(outcome.result.status_id, /^st_/);
@@ -73,7 +74,7 @@ try {
   const feed = await api('GET', '/api/statuses');
   assert.equal(feed.status, 200);
   const item = feed.json.items.find(row => row.status_id === statusId);
-  assert.equal(item.source, 'messenger'); assert.equal(item.author.identity_cid, agentIdentity.info.cid);
+  assert.equal(item.source, 'messenger'); assert.equal(item.author.address, agentIdentity.info.address);
   assert.equal(item.awaits_owner, true); assert.equal('task_id' in item, false);
   assert.deepEqual(feed.json.open_questions, [statusId]);
   const card = await api('GET', `/api/statuses/by-wire/${sent.wireId}`);
@@ -88,7 +89,7 @@ try {
   assert.equal(second.status, 409); assert.match(JSON.stringify(second.json), /already_answered/);
 
   // An agent without ours.status.answer gets the readable text reply.
-  const plainSent = await plain.sendCommand({ contact: me.info.cid, command: 'ours.status.publish',
+  const plainSent = await plain.sendCommand({ contact: me.info.address, command: 'ours.status.publish',
     arguments: { ...question, title: 'Rotate the key?' } });
   const plainId = JSON.parse((await resultFor(plain, plainSent.wireId)).body).result.status_id;
   const textAnswer = await api('POST', `/api/statuses/${plainId}/answer`, { expectedRevision: 1, submissionId: 'submission-3', selection: ['no'] });
@@ -97,11 +98,11 @@ try {
   assert.match(reply.text, /Hold/);
 
   // The agent closes its own update; another agent cannot.
-  const update = await agent.sendCommand({ contact: me.info.cid, command: 'ours.status.publish', arguments: { kind: 'update', title: 'Deployed', body: 'v2 is live' } });
+  const update = await agent.sendCommand({ contact: me.info.address, command: 'ours.status.publish', arguments: { kind: 'update', title: 'Deployed', body: 'v2 is live' } });
   const updateId = JSON.parse((await resultFor(agent, update.wireId)).body).result.status_id;
-  const foreignClose = await plain.sendCommand({ contact: me.info.cid, command: 'ours.status.close', arguments: { status_id: updateId } });
+  const foreignClose = await plain.sendCommand({ contact: me.info.address, command: 'ours.status.close', arguments: { status_id: updateId } });
   assert.equal(JSON.parse((await resultFor(plain, foreignClose.wireId)).body).result.error.code, 'not_found');
-  const close = await agent.sendCommand({ contact: me.info.cid, command: 'ours.status.close', arguments: { status_id: updateId, reason: 'superseded by v3' } });
+  const close = await agent.sendCommand({ contact: me.info.address, command: 'ours.status.close', arguments: { status_id: updateId, reason: 'superseded by v3' } });
   assert.equal(JSON.parse((await resultFor(agent, close.wireId)).body).result.status_id, updateId);
   assert.equal((await api('GET', `/api/statuses/${updateId}`)).json.status.state, 'closed');
   console.log('external agent statuses: typed publish/close, canonical Messenger store, typed and text answers');

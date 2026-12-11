@@ -13,8 +13,8 @@ const ACK = { released: [], closed: [], attempted: 0, notified: 0, failed: 0 };
 function client(extra = {}) {
   return {
     version: async () => ({ version: 'fixture', compat: 3, stateDir: '/operator/daemon' }),
-    chooseIdentity: async () => ({ cid: 'CID-MESSENGER' }),
-    currentIdentity: async () => ({ name: 'Messenger', cid: 'CID-MESSENGER' }),
+    chooseIdentity: async () => ({ principalCid: 'CID-MESSENGER' }),
+    currentIdentity: async () => ({ name: 'Messenger', principalCid: 'CID-MESSENGER' }),
     releaseLease: async () => ACK,
     close() {},
     ...extra,
@@ -108,7 +108,7 @@ test('server drains an admitted HTTP handler before retiring its owner', async (
       entered();
       await gate;
       handlerFinished = true;
-      return { name: 'Messenger', cid: 'CID-MESSENGER' };
+      return { name: 'Messenger', principalCid: 'CID-MESSENGER' };
     } }),
     described: {}, leaseToken: 'fixture-owner',
     readNotificationPage: async (_identity, since, signal) => {

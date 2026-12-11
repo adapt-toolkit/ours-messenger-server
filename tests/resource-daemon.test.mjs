@@ -26,8 +26,9 @@ let http, reader, closed=false;
 const abort = new AbortController();
 let initialGETs=0, dataEventFollowupGETs=0, healthyPeriodicGETs=0, commandRequests=0;
 try {
- const identity = await human.createRootIdentity({skipIfRootExists:true,name:'Human',bio:'initial',exposeLocal:false,localAutoAccept:true});
- await peer.createIdentity({name:'Peer',bio:'',exposeLocal:false,localAutoAccept:true});
+ const identity = await human.createIdentity({name:'Human',type:'application',bio:'initial'});
+ await peer.createPrincipal({name:'remote'});
+ await peer.createIdentity({name:'Peer',type:'agent',principal:'remote',bio:''});
  const invite=await human.generateInvite({name:'Peer'});
  await peer.addContact({invite:invite.blob});
  // Initial contact setup uses SDK source events; no browser content polling.
@@ -47,7 +48,7 @@ try {
  }
  const originalPosition=human.resourcePosition.bind(human);
  human.resourcePosition=async(...args)=>{positionReads++;return originalPosition(...args);};
- const deps={runtime:{client:human},config:{stateDir:root,identity:'Human',publicOrigin:'http://localhost'},identityCid:identity.info.cid,events:new MessengerEventBus()};
+ const deps={runtime:{client:human},config:{stateDir:root,identity:'Human',publicOrigin:'http://localhost'},identityCid:identity.info.principalCid,identityKey:identity.info.address,events:new MessengerEventBus()};
  const requests=[];
  http=createServer((req,res)=>{requests.push(`${req.method} ${req.url}`);void serveApi(req,res,deps);});
  await new Promise(resolve=>http.listen(0,'127.0.0.1',resolve));
@@ -75,13 +76,13 @@ try {
  const views=[
   [{viewId:'identity',resource:'identity'},'/api/identity'],
   [{viewId:'contacts',resource:'contacts'},'/api/contacts'],
-  [{viewId:'messages',resource:'messages',entityId:contact.container_id,window:{limit:50,retainedPages:1}},`/api/conversations/${contact.container_id}/page?limit=50`],
-  [{viewId:'files',resource:'files',entityId:contact.container_id},`/api/conversations/${contact.container_id}/files`],
-  [{viewId:'commands',resource:'commands',entityId:contact.container_id},`/api/contacts/${contact.container_id}/commands`],
+  [{viewId:'messages',resource:'messages',entityId:contact.address,addressing:'address',window:{limit:50,retainedPages:1}},`/api/peers/${contact.principalCid}/${encodeURIComponent(contact.remote)}/page?limit=50`],
+  [{viewId:'files',resource:'files',entityId:contact.address,addressing:'address'},`/api/peers/${contact.principalCid}/${encodeURIComponent(contact.remote)}/files`],
+  [{viewId:'commands',resource:'commands',entityId:contact.address},`/api/contacts/${encodeURIComponent(contact.address)}/commands`],
  ];
  for(const [descriptor,path] of views) {
   const control=await fetch(base+'/api/resource-subscriptions',{method:'POST',headers,body:JSON.stringify({connectionId:connection.connectionId,viewId:descriptor.viewId,subscriptionEpoch:1,descriptor})});
-  assert.equal(control.status,200);const registered=await control.json();
+  assert.equal(control.status,200,`resource registration: ${descriptor.viewId}`);const registered=await control.json();
   const initial=await fetch(base+path,{headers:{'X-Resource-Connection':connection.connectionId,'X-Resource-View':descriptor.viewId,'X-Resource-Epoch':'1','X-Resource-Baseline':registered.baselineId}});
   assert.equal(initial.status,200);await initial.json();initialGETs++;
  }
@@ -99,17 +100,17 @@ try {
  assert.equal((await human.listIncomingMessages()).length,1,'neutral view never consumes unread history');
  await second.getMessages({wire_ids:[wireId]});commandRequests++;
  await untilFrame('selective read update',frame=>frame.data.viewId==='messages'&&frame.data.payload?.upserts?.some(row=>row.id===wireId&&row.item.read===true));
- await second.sendMessage({contact:contact.container_id,text:'outgoing second writer'});commandRequests++;
+ await second.sendMessage({contact:contact.address,text:'outgoing second writer'});commandRequests++;
  await untilFrame('outgoing message',frame=>frame.data.viewId==='messages'&&frame.data.payload?.upserts?.some(row=>row.item.text==='outgoing second writer'));
  await peer.sendFile({contact:'Human',data_base64:Buffer.from('file bytes').toString('base64'),filename:'fixture.txt',mime:'text/plain'});commandRequests++;
  const file=await untilFrame('incoming file metadata',frame=>frame.data.viewId==='files'&&frame.data.payload?.files?.some(row=>row.filename==='fixture.txt'));
  assert.equal(file.data.payload.files[0].size,10);assert.equal(file.data.payload.files[0].blob_path,undefined);
  await peer.registerCommands([{name:'probe',description:'Resource fixture',input_schema:{type:'object'},handler:()=>null}]);commandRequests++;
  await untilFrame('remote catalog',frame=>frame.data.viewId==='commands'&&JSON.stringify(frame.data.payload).includes('probe'));
- await second.renameContact({contact:contact.container_id,name:'Renamed Peer'});commandRequests++;
+ await second.renameContact({contact:contact.address,name:'Renamed Peer'});commandRequests++;
  await untilFrame('renamed contact',frame=>frame.data.viewId==='contacts'&&frame.data.payload?.contacts?.some(row=>row.name==='Renamed Peer'));
- await second.removeContact({contact:contact.container_id});commandRequests++;
- await untilFrame('removed contact',frame=>frame.data.viewId==='contacts'&&Array.isArray(frame.data.payload?.contacts)&&!frame.data.payload.contacts.some(row=>row.container_id===contact.container_id));
+ await second.removeContact({contact:contact.address});commandRequests++;
+ await untilFrame('removed contact',frame=>frame.data.viewId==='contacts'&&Array.isArray(frame.data.payload?.contacts)&&!frame.data.payload.contacts.some(row=>row.address===contact.address));
  // The contact snapshot can arrive while another view still has a queued
  // projection for the same mutation. Measure idle only after every view has
  // delivered coverage through the removal's capture, without a settling sleep.
@@ -141,7 +142,7 @@ try {
  await daemon.close();closed=true;
  const health=await untilFrame('upstream loss',frame=>frame.data.kind==='health'&&frame.data.payload?.healthy===false);
  assert.equal(health.data.payload.reason,'upstream_unavailable');
- console.log(JSON.stringify({result:'resource-daemon PASS',initialGETs,dataEventFollowupGETs,healthyPeriodicGETs,commandRequests,commitToFrameMs,idleCanonicalReads:canonicalReads-idleCanonicalBefore,idlePositionReads:positionReads-idlePositionBefore,source:'reviewed SDK built daemon; unchanged published MUFL packet qualified in1A'}));
+ console.log(JSON.stringify({result:'resource-daemon PASS',initialGETs,dataEventFollowupGETs,healthyPeriodicGETs,commandRequests,commitToFrameMs,idleCanonicalReads:canonicalReads-idleCanonicalBefore,idlePositionReads:positionReads-idlePositionBefore,source:'locally built Principal SDK daemon and packet'}));
 } finally {
  abort.abort();await reader?.cancel().catch(()=>{});
  if(http){http.closeAllConnections();await new Promise(resolve=>http.close(resolve));}

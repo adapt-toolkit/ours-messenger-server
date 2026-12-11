@@ -1,9 +1,11 @@
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { formatAddress, parseAddress } from './peer-address.js';
 
+/** A conversation with one remote identity: `contactId` is its address `name@<principal CID>`. */
 export type ContactTarget = { kind: 'contact'; contactId: string };
 /** An agent status (the Notifications service's `status` target): its event is `status:<statusId>:<revision>`. */
-export type StatusTarget = { kind: 'status'; authorCid: string; statusId: string };
+export type StatusTarget = { kind: 'status'; author: string; statusId: string };
 export interface NotificationInput {
   eventId: string; title: string; body: string; target: ContactTarget | StatusTarget;
   anchor?: { kind: 'messenger-message'; wireId: string };
@@ -14,15 +16,17 @@ interface Entry { id: string; value: unknown; payload?: NotificationInput; opera
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const closed = (value: Record<string, unknown>, keys: string[]) => Object.keys(value).every(key => keys.includes(key));
 const text = (value: unknown, max: number): value is string => typeof value === 'string' && !!value.trim() && value.length <= max;
-export const contactId = (value: unknown): value is string => text(value, 512) && !/[\/\\\x00-\x1f\x7f]/.test(value) && value !== '.' && value !== '..';
-export const contactIdentity = (id: string): string => /^[a-f0-9]{64}$/i.test(id) ? id.toUpperCase() : id;
+/** A contact is an address `name@<principal CID>`; a bare CID would name several identities. */
+export const contactId = (value: unknown): value is string => parseAddress(value) !== null;
+/** The canonical address (upper-case CID, exact name). */
+export const contactIdentity = (id: string): string => { const address = parseAddress(id); return address ? formatAddress(address) : id; };
 export function contactTarget(value: unknown): value is ContactTarget {
   return object(value) && closed(value, ['kind', 'contactId']) && value.kind === 'contact' && contactId(value.contactId);
 }
 const STATUS_ID = /^[A-Za-z0-9_.:-]{1,512}$/;
 export function statusTarget(value: unknown): value is StatusTarget {
-  return object(value) && closed(value, ['kind', 'authorCid', 'statusId']) && value.kind === 'status'
-    && typeof value.authorCid === 'string' && /^[A-F0-9]{64}$/.test(value.authorCid)
+  return object(value) && closed(value, ['kind', 'author', 'statusId']) && value.kind === 'status'
+    && typeof value.author === 'string' && contactIdentity(value.author) === value.author && contactId(value.author)
     && typeof value.statusId === 'string' && STATUS_ID.test(value.statusId);
 }
 const statusEvent = (value: Record<string, unknown>) => statusTarget(value.target) && typeof value.eventId === 'string'

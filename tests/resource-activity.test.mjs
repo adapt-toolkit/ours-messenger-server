@@ -47,7 +47,7 @@ await assert.rejects(projectActivity({ ...fake, async getContactActivity() {
   'metadata from a different bound identity cannot be certified by the expected resource source');
 
 const stateDir = mkdtempSync(join(tmpdir(), 'resource-activity-'));
-const service = () => new ResourceConnections({ client: fake, identity: 'bound', identityCid: 'a'.repeat(64), stateDir,
+const service = () => new ResourceConnections({ client: fake, identity: 'bound', identityCid: 'a'.repeat(64), identityKey: `bound@${'A'.repeat(64)}`, stateDir,
   project: (_descriptor, signal, capturedSource) => { sharedSignal = signal; return projectActivity(fake, signal, capturedSource); } });
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const until = async predicate => {
@@ -124,7 +124,7 @@ try {
     },
   };
   const deps = { runtime: { client }, config: { stateDir, publicOrigin: 'http://localhost', identity: 'bound' },
-    identityCid: 'a'.repeat(64), events: new MessengerEventBus() };
+    identityCid: 'a'.repeat(64), identityKey: `bound@${'A'.repeat(64)}`, events: new MessengerEventBus() };
   const server = createServer((req, res) => void serveApi(req, res, deps));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`, stream = new AbortController();

@@ -15,11 +15,11 @@ assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: candidateDir,
   'runtime SDK candidate worktree must be clean');
 
 const sdkEntry = join(candidateDir, 'dist', 'index.js');
-const cliEntry = join(candidateDir, 'packages', 'cli', 'dist', 'cli.js');
-assert.ok(existsSync(sdkEntry) && existsSync(cliEntry),
-  'build the exact SDK candidate and its CLI workspace before this integration gate');
+const daemonEntry = join(candidateDir, 'packages', 'daemon', 'dist', 'cli.js');
+assert.ok(existsSync(sdkEntry) && existsSync(daemonEntry),
+  'build the exact SDK candidate and its daemon workspace before this integration gate');
 
-const daemon = await startHarnessDaemon('runtime-catalog-reopen', { sdkEntry, cliEntry });
+const daemon = await startHarnessDaemon('runtime-catalog-reopen', { sdkEntry, cliEntry: daemonEntry });
 const appState = mkdtempSync(join(tmpdir(), 'messenger-runtime-catalog-app-'));
 const publicOrigin = 'http://messenger.test';
 let server;
@@ -27,20 +27,19 @@ let server;
 try {
   const { OursClient } = daemon.sdk;
   const provision = new OursClient({ ...daemon.clientOptions, leaseToken: 'catalog-provision' });
-  const me = await provision.createRootIdentity({
-    name: 'Me', bio: 'messenger', exposeLocal: true, localAutoAccept: true, skipIfRootExists: false,
-  });
+  const me = await provision.createIdentity({
+    name: 'Me', type: 'application', bio: 'messenger', });
   const peer = new OursClient({ ...daemon.clientOptions, leaseToken: 'catalog-peer' });
-  const peerIdentity = await peer.createIdentity({
-    name: 'Peer', bio: 'recipient', exposeLocal: true, localAutoAccept: true,
-  });
+  await peer.createPrincipal({ name: 'peer' });
+  const peerIdentity = await peer.createIdentity({ principal: 'peer',
+    name: 'Peer', type: 'agent', bio: 'recipient', });
 
   const invite = await provision.generateInvite({});
   await peer.addContact({ invite: invite.blob });
   await until('existing peer contact', async () =>
-    (await peer.listContacts()).contacts.some((row) => row.container_id === me.info.cid) || undefined);
+    (await peer.listContacts()).contacts.some((row) => row.address === me.info.address) || undefined);
   await until('existing Messenger contact', async () =>
-    (await provision.listContacts()).contacts.some((row) => row.container_id === peerIdentity.info.cid) || undefined);
+    (await provision.listContacts()).contacts.some((row) => row.address === peerIdentity.info.address) || undefined);
   await provision.releaseLease();
 
   const { start } = await import('../src/server.ts');
@@ -50,7 +49,7 @@ try {
   }, { name: 'messenger', version: 'test', sha: 'runtime-catalog-reopen', dirty: false });
   const base = `http://127.0.0.1:${server.port}`;
   const catalog = async () => {
-    const response = await fetch(`${base}/api/contacts/${peerIdentity.info.cid}/commands`);
+    const response = await fetch(`${base}/api/contacts/${encodeURIComponent(peerIdentity.info.address)}/commands`);
     assert.equal(response.status, 200);
     return response.json();
   };
@@ -65,7 +64,7 @@ try {
     const current = await catalog();
     return current.commands.some((row) => row.name === 'runtime.echo') ? current : undefined;
   }, 30_000);
-  assert.equal(added.recipient_cid, peerIdentity.info.cid,
+  assert.equal(added.recipient_cid, peerIdentity.info.address,
     'reopen-time discovery remains bound to the authenticated selected contact');
 
   await peer.registerCommands([]);

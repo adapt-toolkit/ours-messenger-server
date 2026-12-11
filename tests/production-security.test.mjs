@@ -76,6 +76,7 @@ function makeDeps(client = {}) {
     watcherStats: () => ({ pushes: 1, events: 2, reconnects: 0 }),
     events: new MessengerEventBus(),
     identityCid: 'BOUND-CID',
+    identityKey: 'Me@BOUND-CID',
     healthTimeoutMs: 5,
   };
 }
@@ -183,7 +184,7 @@ try {
 }
 
 // Readiness proves both a shared-daemon response and the startup-bound CID.
-const healthy = await call(makeDeps({ currentIdentity: async () => ({ cid: 'BOUND-CID', name: 'Me' }) }), {
+const healthy = await call(makeDeps({ currentIdentity: async () => ({ principalCid: 'BOUND-CID', name: 'Me' }) }), {
   url: '/api/healthz',
 });
 assert.equal(healthy.status, 200);
@@ -192,7 +193,7 @@ assert.deepEqual(healthy.json, {
   pushQueue: { pending: 0, sent: 0, dropped: 0, depth: 0, healthy: true, saturated: false, admissionFailures: 0 },
 });
 
-const saturatedDeps = makeDeps({ currentIdentity: async () => ({ cid: 'BOUND-CID', name: 'Me' }) });
+const saturatedDeps = makeDeps({ currentIdentity: async () => ({ principalCid: 'BOUND-CID', name: 'Me' }) });
 saturatedDeps.push.queueStats = () => ({
   pending: 0, sent: 4_096, dropped: 1, depth: 0, healthy: false, saturated: true, admissionFailures: 2,
 });
@@ -204,7 +205,7 @@ assert.equal(saturatedHealth.json.pushQueue.dropped, 1, 'health does not let pen
 const HEALTH_SECRET = 'TOKEN-health-secret-/private/path?query=secret';
 const unhealthyBodies = [];
 for (const client of [
-  { currentIdentity: async () => ({ cid: 'DIFFERENT-CID' }) },
+  { currentIdentity: async () => ({ principalCid: 'DIFFERENT-CID', name: 'Me' }) },
   { currentIdentity: async () => new Promise(() => {}) },
   { currentIdentity: async () => { throw new Error(HEALTH_SECRET); } },
 ]) {
@@ -219,16 +220,16 @@ assert.deepEqual(unhealthyBodies[1], unhealthyBodies[2]);
 
 // State and error responses expose only explicit public projections.
 const leakyClient = {
-  currentIdentity: async () => ({ cid: 'BOUND-CID', name: 'Me', bio: 'Public bio', persona: HEALTH_SECRET, stateDir: '/private' }),
+  currentIdentity: async () => ({ principalCid: 'BOUND-CID', name: 'Me', bio: 'Public bio', persona: HEALTH_SECRET, stateDir: '/private' }),
   version: async () => ({ brokerUrl: HEALTH_SECRET, internalPort: 49152 }),
 };
 const profile = await call(makeDeps(leakyClient), { url: '/api/identity' });
 assert.equal(profile.status, 200);
-assert.deepEqual(profile.json, { cid: 'BOUND-CID', name: 'Me', bio: 'Public bio' });
+assert.deepEqual(profile.json, { principalCid: 'BOUND-CID', name: 'Me', address: 'Me@BOUND-CID', bio: 'Public bio' });
 assert.ok(!profile.wire.includes(HEALTH_SECRET) && !profile.wire.includes('/private'), '/api/identity projects only public profile fields');
 const state = await call(makeDeps(leakyClient), { url: '/api/state' });
 assert.equal(state.status, 200);
-assert.deepEqual(state.json.identity, { cid: 'BOUND-CID', name: 'Me', bio: 'Public bio' });
+assert.deepEqual(state.json.identity, { principalCid: 'BOUND-CID', name: 'Me', address: 'Me@BOUND-CID', bio: 'Public bio' });
 assert.equal(state.json.runtime.ownership, 'shared-daemon');
 for (const forbidden of [HEALTH_SECRET, '/private', 'stateDir', 'brokerUrl', 'internalPort', 'selection', 'tokenSource']) {
   assert.ok(!state.wire.includes(forbidden), `/api/state redacts ${forbidden}`);

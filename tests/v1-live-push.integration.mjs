@@ -58,11 +58,10 @@ const selection = {
   env: {},
 };
 const attach = () => attachOursClient({ ...selection, leaseToken: randomUUID() });
-const defaults = (name) => ({
+const defaults = (name, type = 'application') => ({
   name,
+  type,
   bio: 'Live Web Push integration fixture',
-  exposeLocal: false,
-  localAutoAccept: true,
 });
 const foregroundText = 'foreground live push evidence';
 const backgroundText = 'background live push evidence';
@@ -83,8 +82,8 @@ let peer;
 let browser;
 let context;
 let page;
-let identityCid;
-let peerCid;
+let identityAddress;
+let peerAddress;
 let subscriptionCreated = false;
 let failed = false;
 
@@ -121,7 +120,7 @@ async function startMessenger() {
     try {
       const health = await api('/api/healthz');
       if (health.status === 'ok') {
-        assert.equal(health.identityCid, identityCid);
+        assert.equal(health.identityCid, identityAddress.split('@').at(-1));
         return;
       }
     } catch { /* bounded readiness retry */ }
@@ -132,7 +131,7 @@ async function startMessenger() {
 
 async function historyMessage(text) {
   return waitFor(async () => {
-    const history = await api(`/api/conversations/${encodeURIComponent(peerCid)}`);
+    const history = await api(`/api/conversations/${encodeURIComponent(peerAddress)}/page`);
     return history.messages.find((row) => row.text === text);
   }, 'canonical messenger history message', 45_000);
 }
@@ -159,7 +158,7 @@ async function normalBrowserUnsubscribe() {
   let subscribed = false;
   try { subscribed = await nativeSubscriptionExists(); } catch { return; }
   if (!subscribed) return;
-  await page.goto(`${origin}/chats/${encodeURIComponent(peerCid)}`, {
+  await page.goto(`${origin}/chats/${encodeURIComponent(peerAddress)}`, {
     waitUntil: 'domcontentloaded', timeout: 30_000,
   });
   const settings = page.getByRole('button', { name: 'Settings' });
@@ -206,22 +205,23 @@ try {
   await waitForPort(brokerPort);
   await startDaemon();
   root = await attach();
-  await root.createRootIdentity({ ...defaults('MessengerLiveRoot'), skipIfRootExists: false });
+  await root.createIdentity(defaults('MessengerLiveObserver'));
   creator = await attach();
   await creator.createIdentity(defaults('MessengerLivePush'));
-  identityCid = (await creator.currentIdentity()).cid;
+  identityAddress = (await creator.currentIdentity()).address;
   await creator.releaseLease();
   await creator.close();
   creator = undefined;
   peer = await attach();
-  await peer.createIdentity(defaults('MessengerLivePeer'));
-  peerCid = (await peer.currentIdentity()).cid;
+  await peer.createPrincipal({ name: 'peer' });
+  await peer.createIdentity({ ...defaults('MessengerLivePeer', 'agent'), principal: 'peer' });
+  peerAddress = (await peer.currentIdentity()).address;
   await startMessenger();
   const invite = await api('/api/invites', { mode: 'public' });
   await peer.addContact({ invite: invite.blob });
   await waitFor(async () => (await peer.listContacts()).contacts.some((row) => row.name === 'MessengerLivePush'),
     'real peer contact', 45_000);
-  await waitFor(async () => (await api('/api/contacts')).contacts.some((row) => row.container_id === peerCid),
+  await waitFor(async () => (await api('/api/contacts')).contacts.some((row) => row.address === peerAddress),
     'messenger peer contact', 45_000);
   stage('real-runtime-ready', { broker: true, daemon: true, messenger: true, peer: true });
 
@@ -236,7 +236,7 @@ try {
   page.on('console', (message) => {
     if (message.type() === 'error') recordPageRuntimeError('console-error', message.text());
   });
-  await page.goto(`${origin}/chats/${encodeURIComponent(peerCid)}`, {
+  await page.goto(`${origin}/chats/${encodeURIComponent(peerAddress)}`, {
     waitUntil: 'domcontentloaded', timeout: 30_000,
   });
   await page.getByRole('button', { name: 'Settings' }).waitFor({ timeout: 30_000 });
@@ -341,7 +341,7 @@ try {
 
   await page.getByRole('button', { name: 'Close Settings' }).click();
   const beforeForeground = (await api('/api/state')).pushQueue;
-  await peer.sendMessage({ contact: identityCid, text: foregroundText });
+  await peer.sendMessage({ contact: identityAddress, text: foregroundText });
   const foreground = await historyMessage(foregroundText);
   await page.getByLabel('Conversation timeline').getByText(foregroundText, { exact: true }).waitFor({ timeout: 45_000 });
   await waitFor(async () => (await api('/api/state')).pushQueue.sent > beforeForeground.sent,
@@ -356,7 +356,7 @@ try {
   const heartbeatAgeMs = Date.now() - heartbeatWaitStarted;
   assert(heartbeatAgeMs > 30_000, 'foreground heartbeat must expire before the background send');
   const beforeBackground = (await api('/api/state')).pushQueue;
-  await peer.sendMessage({ contact: identityCid, text: backgroundText });
+  await peer.sendMessage({ contact: identityAddress, text: backgroundText });
   const background = await historyMessage(backgroundText);
   const expectedTag = `ours-${background.wire_id.slice(0, 256)}`;
   const notification = await waitFor(async () => {

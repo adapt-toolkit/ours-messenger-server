@@ -54,7 +54,7 @@ try {
 
   assert.equal(statusFor('e2e', 'W'), 'accepted');
   assert.equal(statusFor('sent', 'W'), 'accepted');
-  assert.equal(statusFor('introduced', 'W'), 'accepted');
+  assert.equal(statusFor('introduced', 'W'), 'indeterminate', 'introductions no longer exist');
   assert.equal(statusFor('migrating', 'W'), 'pending');
   assert.equal(statusFor('deferred', 'W'), 'pending');
   assert.equal(statusFor('refused', 'W'), 'failed');

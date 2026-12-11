@@ -114,14 +114,19 @@ export async function startRuntime(
   };
 }
 
-/** Bind one pre-existing shared-daemon identity. Messenger never provisions it. */
+/**
+ * Bind one pre-existing shared-daemon identity (actor type `application`, created by the installer
+ * or the ours CLI in the default principal). Messenger never provisions it. `cid` is the identity's
+ * principal CID, shared with every identity of that principal; `address` (`name@<principal CID>`)
+ * is the identity's own key for Messenger state.
+ */
 export async function bindIdentity(
   runtime: Runtime,
   cfg: MessengerConfig,
-): Promise<{ readonly name: string; readonly cid: string }> {
+): Promise<{ readonly name: string; readonly cid: string; readonly address: string }> {
   try {
     const binding = await runtime.client.chooseIdentity({ name: cfg.identity, force: cfg.force });
-    return { name: cfg.identity, cid: binding.cid };
+    return { name: cfg.identity, cid: binding.principalCid, address: `${cfg.identity}@${binding.principalCid}` };
   } catch (error) {
     if (!hasCode(error, 'NO_SUCH_IDENTITY')) throw error;
     throw new ConfigurationError(

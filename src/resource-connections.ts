@@ -172,6 +172,7 @@ export class ResourceConnections {
     client: OursClient;
     identity: string;
     identityCid: string;
+    identityKey: string;
     stateDir: string;
     project(descriptor: ResourceDescriptor, signal: AbortSignal, source?: IdentityResourcePosition): Promise<unknown>;
   }) {}
@@ -283,13 +284,13 @@ export class ResourceConnections {
     connection = { id, controller, output, views: new Map(), epochs: new Map(), observer, localRevision: 0, projectionTail: Promise.resolve(), coverageQueued: false, close };
     this.#connections.set(id, connection);
     response.once('close', close);
-    subscribeHumanProfile(this.deps.stateDir, this.deps.identityCid, () => {
+    subscribeHumanProfile(this.deps.stateDir, this.deps.identityKey, () => {
       if (!connection || controller.signal.aborted) return;
       connection.localRevision++;
       for (const view of connection.views.values()) if (view.descriptor.resource === 'identity') this.#schedule(connection, view);
     }, controller.signal);
     // External agents' statuses are local server state, not identity-resource state: a committed change re-projects them.
-    subscribeStatuses(this.deps.stateDir, this.deps.identityCid, () => {
+    subscribeStatuses(this.deps.stateDir, this.deps.identityKey, () => {
       if (!connection || controller.signal.aborted) return;
       connection.localRevision++;
       for (const view of connection.views.values()) if (view.descriptor.resource === 'statuses') this.#schedule(connection, view);

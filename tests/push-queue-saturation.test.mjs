@@ -21,7 +21,7 @@ const subscription = {
 };
 const job = (index, status = 'sent', now = Date.now()) => ({
   id: `CID-ME:WIRE-${index}:message`, identityCid: 'CID-ME', wireId: `WIRE-${index}`, kind: 'message',
-  contactId: 'CID-AGENT', createdAt: now - 1_000, expiresAt: now + 60_000, attempts: 0,
+  contactId: `agent@${'A'.repeat(64)}`, createdAt: now - 1_000, expiresAt: now + 60_000, attempts: 0,
   nextAttemptAt: now, targetBindingIds: ['binding'], deliveredBindingIds: status === 'sent' ? ['binding'] : [],
   status, sentCount: status === 'sent' ? 1 : 0, ...(status === 'pending' ? {} : { completedAt: now - 500 }),
 });
@@ -44,7 +44,7 @@ function legacyState(jobs) {
     writeFileSync(join(dir, 'push.json'), JSON.stringify(legacyState(Array.from({ length: 4_096 }, (_, i) => job(i)))), { mode: 0o600 });
     const store = PushStore.open(dir, 'CID-ME', env);
     store.ensure(subscription);
-    assert.equal(store.admitJob({ wireId: 'NEW', kind: 'message', contactId: 'CID-AGENT' }).status, 'queued',
+    assert.equal(store.admitJob({ wireId: 'NEW', kind: 'message', contactId: `agent@${'A'.repeat(64)}` }).status, 'queued',
       'migration removes obsolete seven-day terminal history before admitting new work');
     const stats = store.queueStats();
     assert.ok(stats.tombstones <= 256, 'dedupe tombstones are deliberately small and bounded');
@@ -65,7 +65,7 @@ function legacyState(jobs) {
     const queue = new PushDeliveryQueue({
       store, client: {}, identityCid: 'CID-ME', log: { info() {}, warn(line) { logs.push(line); } }, autoStart: false,
     });
-    assert.equal(queue.admit({ event: 'message_received', sender_id: 'CID-AGENT', wire_id: 'BLOCKED' }).status, 'saturated');
+    assert.equal(queue.admit({ event: 'message_received', sender_id: 'A'.repeat(64), sender_identity: 'agent', wire_id: 'BLOCKED' }).status, 'saturated');
     assert.match(logs.join('\n'), /push_queue_saturated.*wire=BLOCKED/, 'saturation emits an explicit structured operator log');
     const stats = store.queueStats();
     assert.equal(stats.pending, 4_096);
@@ -91,7 +91,7 @@ function legacyState(jobs) {
     const page = {
       cursor: 200,
       events: Array.from({ length: 4_200 }, (_, index) => ({
-        event: 'message_received', sender_id: 'CID-AGENT', sender_name: 'Agent',
+        event: 'message_received', sender_id: 'A'.repeat(64), sender_identity: 'agent', sender_name: 'Agent',
         wire_id: `AGENT-${index}`, date: new Date(now + index).toISOString(),
       })),
     };
@@ -176,13 +176,13 @@ function legacyState(jobs) {
     };
     const first = new PushDeliveryQueue(options);
     const second = new PushDeliveryQueue(options);
-    assert.equal(first.enqueue({ event: 'message_received', sender_id: 'CID-AGENT', wire_id: 'CONCURRENT' }), true);
+    assert.equal(first.enqueue({ event: 'message_received', sender_id: 'A'.repeat(64), sender_identity: 'agent', wire_id: 'CONCURRENT' }), true);
     await Promise.all([first.drainDue(), second.drainDue()]);
     assert.equal(sends, 1, 'concurrent workers cannot both claim the same pending job');
-    assert.equal(first.enqueue({ event: 'message_received', sender_id: 'CID-AGENT', wire_id: 'CONCURRENT' }), false,
+    assert.equal(first.enqueue({ event: 'message_received', sender_id: 'A'.repeat(64), sender_identity: 'agent', wire_id: 'CONCURRENT' }), false,
       'short-lived tombstone dedupes source replay after successful cleanup');
     now += 16 * 60 * 1_000;
-    assert.equal(first.enqueue({ event: 'message_received', sender_id: 'CID-AGENT', wire_id: 'CONCURRENT' }), true,
+    assert.equal(first.enqueue({ event: 'message_received', sender_id: 'A'.repeat(64), sender_identity: 'agent', wire_id: 'CONCURRENT' }), true,
       'tombstone expires instead of retaining delivery history');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }

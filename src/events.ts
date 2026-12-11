@@ -1,3 +1,5 @@
+import { formatAddress, notificationPeer } from './peer-address.js';
+
 /**
  * Ephemeral browser invalidations. Conversation history in MUFL remains the only
  * canonical state; nothing in this module applies or persists receipt state.
@@ -44,13 +46,14 @@ const nonEmpty = (value: unknown): value is string => typeof value === 'string' 
  * become a generic snapshot invalidation.
  */
 export function normalizeNotification(record: Record<string, unknown>): MessengerEvent {
+  const peer = notificationPeer(record);
   if (record.event === 'message_received') {
-    if (!nonEmpty(record.sender_id) || !nonEmpty(record.wire_id) || !nonEmpty(record.date)) {
+    if (!peer || !nonEmpty(record.wire_id) || !nonEmpty(record.date)) {
       return { type: 'sync_required', reason: 'legacy_event' };
     }
     return {
       type: 'message_received',
-      contact_id: record.sender_id,
+      contact_id: formatAddress(peer),
       wire_id: record.wire_id,
       date: record.date,
     };
@@ -60,7 +63,7 @@ export function normalizeNotification(record: Record<string, unknown>): Messenge
     const kind = record.kind;
     const wireIds = record.wire_ids;
     if (
-      !nonEmpty(record.sender_id) ||
+      !peer ||
       (kind !== 'delivered' && kind !== 'read') ||
       !Array.isArray(wireIds) ||
       !wireIds.every(nonEmpty)
@@ -69,7 +72,7 @@ export function normalizeNotification(record: Record<string, unknown>): Messenge
     }
     return {
       type: 'receipt_received',
-      contact_id: record.sender_id,
+      contact_id: formatAddress(peer),
       kind,
       wire_ids: [...wireIds],
       // Receipt time is not present in the currently published actor contract.
@@ -79,12 +82,12 @@ export function normalizeNotification(record: Record<string, unknown>): Messenge
   }
 
   if (record.event === 'file_received') {
-    if (!nonEmpty(record.sender_id) || !nonEmpty(record.wire_id) || !nonEmpty(record.date)) {
+    if (!peer || !nonEmpty(record.wire_id) || !nonEmpty(record.date)) {
       return { type: 'sync_required', reason: 'legacy_event' };
     }
     return {
       type: 'file_received',
-      contact_id: record.sender_id,
+      contact_id: formatAddress(peer),
       wire_id: record.wire_id,
       date: record.date,
     };

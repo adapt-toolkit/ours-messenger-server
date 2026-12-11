@@ -78,14 +78,12 @@ const ownStateDir = mkdtempSync(join(tmpdir(), 'messenger-e2e-app-state-'));
 const publicOrigin = 'http://messenger.test';
 const { OursClient } = daemon.sdk;
 const provision = new OursClient({ ...daemon.clientOptions, leaseToken: 'provision' });
-const human = await provision.createRootIdentity({
-  name: 'Me', bio: 'messenger identity', exposeLocal: true,
-  localAutoAccept: true, skipIfRootExists: false,
-});
+const human = await provision.createIdentity({
+  name: 'Me', type: 'application', bio: 'messenger identity', });
 const peer = new OursClient({ ...daemon.clientOptions, leaseToken: 'peer-lease' });
-const peerIdentity = await peer.createIdentity({
-  name: 'Peer', bio: 'the other end', exposeLocal: true, localAutoAccept: true,
-});
+await peer.createPrincipal({ name: 'peer' });
+const peerIdentity = await peer.createIdentity({ principal: 'peer',
+  name: 'Peer', type: 'agent', bio: 'the other end', });
 const invite = await provision.generateInvite({});
 await peer.addContact({ invite: invite.blob });
 await until('the contact link', async () => {
@@ -196,14 +194,15 @@ t.eq(build.json.name, '@ours.network/messenger-server', 'GET /api/build-info ide
 t.eq(build.json.sha, '3fb10cc41af69e1a15cb99eab1c1b408ec245de0', 'and reports its build-time full commit');
 const health = await api('GET', '/api/healthz');
 t.eq(health.status, 200, 'GET /api/healthz proves the shared daemon lease is ready');
-t.eq(health.json.identityCid, who.json.cid, 'and matches the startup-bound identity CID');
+t.eq(health.json.identityCid, who.json.principalCid, 'and matches the startup-bound identity CID');
 
 // ---- contacts and invites ----------------------------------------------------
 const contacts = await api('GET', '/api/contacts');
 t.ok(contacts.json.contacts.some((c) => c.name === 'Peer'), 'GET /api/contacts lists the peer');
-const roots = await api('GET', '/api/contacts/roots');
-t.ok(typeof roots.json.roots === 'object' && roots.json.roots !== null,
-     'GET /api/contacts/roots returns the roots map — the old listContactRoots, no separate op needed');
+const peerPath = `/api/peers/${peerIdentity.info.principalCid}/${encodeURIComponent(peerIdentity.info.name)}`;
+const peerView = await api('GET', peerPath);
+t.eq(peerView.json.peer, { kind: 'address', cid: peerIdentity.info.principalCid, name: peerIdentity.info.name },
+    'GET /api/peers identifies the exact peer in its Principal');
 const invites = await api('GET', '/api/invites');
 t.ok(Array.isArray(invites.json), 'GET /api/invites returns a list — the old listPendingInvites');
 
@@ -310,30 +309,30 @@ const eventsStream = await openEvents();
 const connected = await eventsStream.next('sync_required');
 t.eq(connected.reason, 'connected', 'the live stream is subscribed before the outgoing send');
 const sent = await api('POST', '/api/messages/send', {
-  contact: peerIdentity.info.cid,
+  contact: peerIdentity.info.address,
   text: 'reply from the server',
   reply_to_wire_id: sentId,
 });
 t.eq(sent.status, 200, 'POST /api/messages/send sends as the bound identity');
 t.eq(typeof sent.json.wire_id, 'string', 'text send response exposes the canonical wire id to browser reconciliation');
 const deliveredEvent = await eventsStream.next('receipt_received');
-t.eq(deliveredEvent.contact_id, peerIdentity.info.cid,
+t.eq(deliveredEvent.contact_id, peerIdentity.info.address,
   'the authoritative live delivery receipt stays scoped to the ordinary-chat contact');
 t.eq(deliveredEvent.kind, 'delivered', 'the open idle conversation receives the delivered transition');
 t.eq(deliveredEvent.wire_ids, [sent.json.wire_id], 'the receipt names only the outgoing message it updates');
 await until('the reply to reach the peer', async () => {
-  const v = await peer.listHistory({ peer_cid: human.info.cid, limit: 20 });
+  const v = await peer.listHistory({ peer_cid: human.info.principalCid, peer_identity: human.info.name, limit: 20 });
   return v.items.some((m) => m.direction === 'in' && m.text === 'reply from the server') ? v : undefined;
 });
 t.ok(true, 'and it arrives at the peer');
 await peer.getMessages({ wire_ids: [sent.json.wire_id] });
 const readEvent = await eventsStream.next('receipt_received');
-t.eq(readEvent.contact_id, peerIdentity.info.cid,
+t.eq(readEvent.contact_id, peerIdentity.info.address,
   'the authoritative human-read receipt stays scoped to the same ordinary chat');
 t.eq(readEvent.kind, 'read', 'the already-open idle conversation advances from delivered to read');
 t.eq(readEvent.wire_ids, [sent.json.wire_id], 'the read receipt names only the consumed outgoing message');
 await eventsStream.close();
-const replyPage = await api('GET', `/api/conversations/${encodeURIComponent(peerIdentity.info.cid)}/page?limit=10`);
+const replyPage = await api('GET', `/api/conversations/${encodeURIComponent(peerIdentity.info.address)}/page?limit=10`);
 const replyRow = replyPage.json.messages.find((message) => message.text === 'reply from the server');
 t.eq(replyRow.reply_to, { wire_id: sentId }, 'reply correlation survives the SDK history projection and renders from canonical wire ids');
 
@@ -341,7 +340,7 @@ t.eq(replyRow.reply_to, { wire_id: sentId }, 'reply correlation survives the SDK
 const photoV1 = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
 const photoV2 = Buffer.from('89504e470d0a1a0a0000000d4948445201', 'hex');
 const sendPhoto = (bytes) => api('POST', '/api/messages/send-file', {
-  contact: peerIdentity.info.cid,
+  contact: peerIdentity.info.address,
   data_base64: bytes.toString('base64'),
   filename: 'photo.png',
   mime: 'image/png',
@@ -362,7 +361,7 @@ t.eq(readFileSync(peerPhotos.files.find((file) => file.wire_id === photoWire1).p
   'photo v1 round-trips byte-for-byte to the isolated identity');
 t.eq(readFileSync(peerPhotos.files.find((file) => file.wire_id === photoWire2).path), photoV2,
   'photo v2 round-trips independently without overwriting v1');
-const photoInventory = await api('GET', `/api/conversations/${encodeURIComponent(peerIdentity.info.cid)}/files`);
+const photoInventory = await api('GET', `/api/conversations/${encodeURIComponent(peerIdentity.info.address)}/files`);
 const photoVersions = photoInventory.json.files.filter((file) => file.logical_name === 'photo.png');
 t.eq(photoVersions.length, 2, 'dialog inventory preserves both logical file versions');
 t.eq(photoVersions.map((file) => file.version), [1, 2],
@@ -372,13 +371,13 @@ t.ok(photoVersions.every((file) => file.kind === 'photo' && file.sha256 && file.
 
 const voiceBytes = Buffer.from('OggS\u0000ours-voice-opus-fixture');
 const voiceSent = await peer.sendFile({
-  contact: who.json.cid,
+  contact: who.json.address,
   data_base64: voiceBytes.toString('base64'),
   filename: 'voice-message-2026-08-15T00-00-00.000Z.ogg',
   mime: 'audio/ogg;codecs=opus;x-ours-kind=voice-message',
 });
 const voiceInventory = await until('voice metadata to appear in the dialog inventory', async () => {
-  const view = await api('GET', `/api/conversations/${encodeURIComponent(peerIdentity.info.cid)}/files`);
+  const view = await api('GET', `/api/conversations/${encodeURIComponent(peerIdentity.info.address)}/files`);
   return view.json.files.some((file) => file.wire_id === voiceSent.wireId) ? view : undefined;
 });
 const voiceMeta = voiceInventory.json.files.find((file) => file.wire_id === voiceSent.wireId);
@@ -389,19 +388,19 @@ t.eq(fetchedVoice.status, 200, 'explicit browser fetch retrieves voice bytes and
 const voiceResponse = await fetch(`${base}/api/media/${encodeURIComponent(voiceSent.wireId)}`);
 t.eq(Buffer.from(await voiceResponse.arrayBuffer()), voiceBytes, 'voice playback/download route returns the exact received bytes');
 t.eq(voiceResponse.headers.get('content-type'), 'audio/ogg', 'voice playback uses the real safe base MIME');
-const storedVoice = (await api('GET', `/api/conversations/${encodeURIComponent(peerIdentity.info.cid)}/files`)).json.files
+const storedVoice = (await api('GET', `/api/conversations/${encodeURIComponent(peerIdentity.info.address)}/files`)).json.files
   .find((file) => file.wire_id === voiceSent.wireId);
 t.ok(storedVoice.available && storedVoice.sha256?.length === 64, 'fetched voice is retained privately with a verified digest');
 
 const hostileSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>fetch("/api/pwned")</script></svg>');
 const hostileSent = await peer.sendFile({
-  contact: who.json.cid,
+  contact: who.json.address,
   data_base64: hostileSvg.toString('base64'),
   filename: 'hostile.svg',
   mime: 'image/svg+xml',
 });
 await until('hostile media metadata to appear', async () => {
-  const view = await api('GET', `/api/conversations/${encodeURIComponent(peerIdentity.info.cid)}/files`);
+  const view = await api('GET', `/api/conversations/${encodeURIComponent(peerIdentity.info.address)}/files`);
   return view.json.files.some((file) => file.wire_id === hostileSent.wireId) ? view : undefined;
 });
 await api('POST', '/api/files/fetch', { wire_ids: [hostileSent.wireId] });

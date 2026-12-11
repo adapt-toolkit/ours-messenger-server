@@ -24,7 +24,7 @@ import { presentContacts } from '../src/api.ts';
 const t = counter();
 
 const ROOM = 'ours-cowork-room:atelier';
-const ROOM_NAMED = 'ours-cowork:Fix room message rendering in Messenger';
+const ROOM_NAMED = 'cowork:Fix room message rendering in Messenger';
 const ROOM_V051 = 'ours-cowork-01hzyk8m0000000000000000aa';
 const ROOM_FRIENDLY = 'ours-cowork-release-2-room-01hzyk8m0000000000000000aa';
 const ROOM_LEGACY = 'cowork-room-01hzyk8m0000000000000000aa';
@@ -83,15 +83,15 @@ t.ok(true, 'no preview exposes author.identity');
 // emit three grammars. All must be recognised, and near-misses must stay
 // ordinary contacts — a false positive would reinterpret a person's messages.
 t.ok(isCoworkRoomContact(ROOM), 'a named room identity (ours-cowork-room:<name>) is a room');
-t.ok(isCoworkRoomContact(ROOM_NAMED), 'a current named room identity (ours-cowork:<name>) is a room');
+t.ok(isCoworkRoomContact(ROOM_NAMED), 'a current named room identity (cowork:<name>) is a room');
 t.ok(isCoworkRoomContact(ROOM_V051), 'a ULID room identity (ours-cowork-<ulid>) is a room');
 t.ok(isCoworkRoomContact(ROOM_FRIENDLY), 'a configured friendly room identity is a room');
 t.ok(isCoworkRoomContact(ROOM_LEGACY), 'a legacy room identity (cowork-room-<ulid>) is a room');
 t.ok(!isCoworkRoomContact('ours-cowork-'), 'the bare ULID prefix alone is not a room');
 t.ok(!isCoworkRoomContact('ours-cowork-not-a-ulid'), 'a ULID-prefixed name with an invalid ULID is not a room');
 t.ok(!isCoworkRoomContact('ours-cowork-01HZYK8M0000000000000000AA'), 'an uppercase ULID is not a room — the grammar is lowercase Crockford');
-t.ok(!isCoworkRoomContact('ours-cowork:'), 'the current named-room prefix requires a non-empty suffix');
-t.ok(!isCoworkRoomContact(`ours-cowork:${'a'.repeat(65)}`), 'the current named-room suffix is bounded');
+t.ok(!isCoworkRoomContact('cowork:'), 'the current named-room prefix requires a non-empty suffix');
+t.ok(!isCoworkRoomContact(`cowork:${'a'.repeat(65)}`), 'the current named-room suffix is bounded');
 t.ok(!isCoworkRoomContact(PERSON), 'an ordinary contact is not a room');
 
 t.eq(roomContactLabel(ROOM), 'atelier', 'a named room labels as its name');
@@ -136,14 +136,12 @@ for (const identity of [ROOM_FRIENDLY, ROOM_V051, ROOM_LEGACY]) {
 t.eq(contactDisplayName(ROOM_FRIENDLY), 'Release 2 room', 'the shared presentation helper uses the strict parser');
 
 const contacts = presentContacts({
-  contacts: [{ name: ROOM_FRIENDLY, container_id: 'CID-FRIENDLY' }, { name: PERSON, container_id: 'CID-PERSON' }],
-  pending: [{ name: ROOM_FRIENDLY, container_id: 'CID-PENDING', queued: 1 }],
-  roots: {}, degraded: [], renames: {},
+  contacts: [{ name: ROOM_FRIENDLY, remote: ROOM_FRIENDLY, principalCid: 'F'.repeat(64) }, { name: PERSON, remote: PERSON, principalCid: 'E'.repeat(64) }],
+  origins: {},
 });
 t.eq(contacts.contacts[0].name, ROOM_FRIENDLY, 'the API preserves the SDK contact name for room-shape recognition');
 t.eq(contacts.contacts[0].display_name, 'Release 2 room', 'the API exposes the intended presentation label additively');
 t.eq(contacts.contacts[1].display_name, PERSON, 'the API leaves ordinary contact labels unchanged');
-t.eq(contacts.pending[0].display_name, 'Release 2 room', 'the API presents pending friendly rooms consistently');
 
 // A message relayed under the v0.5.1 identity renders through the same funnel.
 const v051 = pageFor(ROOM_V051, [msg(roomBody({ kind: 'room_msg', text: 'pushed the branch' }), 1)]);
@@ -157,7 +155,7 @@ const unsignedNamedBody = JSON.stringify({
 });
 t.eq(pageFor(ROOM_NAMED, [msg(unsignedNamedBody, 1)]).preview, 'Secretary · render the live room envelope',
      'a current named room renders its unsigned transport-authenticated envelope');
-t.eq(pageFor('not-ours-cowork:Fix room message rendering in Messenger', [msg(unsignedNamedBody, 1)]).preview, unsignedNamedBody,
+t.eq(pageFor('not-cowork:Fix room message rendering in Messenger', [msg(unsignedNamedBody, 1)]).preview, unsignedNamedBody,
      'a named-room prefix near-miss remains ordinary literal JSON');
 
 // ---- 2. what must NOT be claimed -------------------------------------------
@@ -184,13 +182,14 @@ t.eq(pageFor(ROOM, []).preview, '', 'an empty conversation has no preview');
 
 // ---- 4. the push notification, through the real durable projection --------
 const roomText = roomBody({ kind: 'room_msg', text: 'the deploy is green' });
+const ROOM_CID = 'E'.repeat(64);
 const client = {
   getHistoryItem: async () => ({
-    ...msg(roomText, 1), direction: 'in', peer: { id: 'CID-ROOM', name: ROOM },
+    ...msg(roomText, 1), direction: 'in', peer: { id: ROOM_CID, name: ROOM }, peer_identity: 'cowork:release-2',
   }),
 };
 const pushed = await projectPushEvent(client, {
-  id: 'CID-ME:W1:message', identityCid: 'CID-ME', wireId: 'W1', kind: 'message', contactId: 'CID-ROOM',
+  id: 'CID-ME:W1:message', identityCid: 'CID-ME', wireId: 'W1', kind: 'message', contactId: `cowork:release-2@${ROOM_CID}`,
   senderName: ROOM_FRIENDLY, createdAt: 1, expiresAt: 2, attempts: 0, nextAttemptAt: 1,
   targetBindingIds: [], deliveredBindingIds: [], status: 'pending', sentCount: 0,
 });
