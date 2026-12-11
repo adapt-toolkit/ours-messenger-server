@@ -197,15 +197,27 @@ test('dangling owner record symlink is preserved and refused before admission', 
   });
 });
 
-test('unsafe ancestry refuses before creating child application state', ownerTest, async t=>{
+test('readable 0775/0755 state ancestry and 0644/0664 owner state are accepted and resumed', ownerTest, async t=>{
   await selected(t,async(cfg)=>{
     const {mkdirSync,chmodSync}=await import('node:fs');
-    const unsafe=join(cfg.stateDir,'unsafe');mkdirSync(unsafe);chmodSync(unsafe,0o777);
-    const target=join(unsafe,'child');
-    let admitted=false;
-    await assert.rejects(startRuntime({...cfg,stateDir:target},BUILD,async()=>{admitted=true;return client();}),/ancestry|private/i);
-    assert.equal(admitted,false);
-    assert.equal(existsSync(target),false,'unsafe parents must not acquire child state during refusal');
+    // Permission bits are not validated (Owner M1): group-writable ancestry, a 0755 state
+    // directory and readable owner files are ordinary state; type, symlink and owner checks remain.
+    const shared=join(cfg.stateDir,'shared');mkdirSync(shared);chmodSync(shared,0o775);
+    const target=join(shared,'child');mkdirSync(target);chmodSync(target,0o755);
+    const path=join(target,'owner-session.json');
+    let firstOwner;
+    await assert.rejects(startRuntime({...cfg,stateDir:target},BUILD,async options=>{
+      firstOwner=options.leaseToken;
+      return client({version:async()=>{throw Error('startup unavailable');}});
+    }),/startup unavailable/);
+    assert.equal(record(path).phase,'active');
+    chmodSync(path,0o644);chmodSync(join(target,'owner-session.lock'),0o664);
+    const runtime=await startRuntime({...cfg,stateDir:target},BUILD,async options=>{
+      assert.equal(options.leaseToken,firstOwner,'the readable saved owner resumes');
+      return client();
+    });
+    await runtime.close();
+    assert.equal(existsSync(path),false);
   });
 });
 

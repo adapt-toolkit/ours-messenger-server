@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, chmodSync } from 'node:fs';
+import { mkdtempSync, rmSync, chmodSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as profiles from '../src/workspace-profile.ts';
@@ -18,13 +18,22 @@ try {
   assert.deepEqual(observed, [], 'another identity cannot wake the profile view');
   profiles.writeHumanProfile(dir, cid, { name: 'Committed' });
   assert.deepEqual(observed, [{ fullName: null, name: 'Committed', surname: null }]);
-  chmodSync(dir, 0o755);
-  assert.throws(() => profiles.writeHumanProfile(dir, cid, { name: 'Rejected' }), /Private profile directory/);
-  assert.equal(observed.length, 1, 'failed write does not publish');
+  // Permission bits are not validated (Owner M1): readable 0755/0775 profile directories and
+  // 0644/0664 profile files are read and replaced; type, symlink and owner checks remain.
+  for (const [dirMode, fileMode] of [[0o755, 0o644], [0o775, 0o664]]) {
+    chmodSync(dir, dirMode);
+    chmodSync(join(dir, `human-${cid}.json`), fileMode);
+    assert.deepEqual(profiles.readHumanProfile(dir, cid), { fullName: null, name: observed.length === 1 ? 'Committed' : 'Readable', surname: null });
+    profiles.writeHumanProfile(dir, cid, { name: 'Readable' });
+    assert.deepEqual(profiles.readHumanProfile(dir, cid), { fullName: null, name: 'Readable', surname: null });
+  }
+  assert.equal(observed.length, 3, 'each committed write publishes');
+  symlinkSync(join(dir, `human-${other}.json`), join(dir, `human-${'c'.repeat(64)}.json`));
+  assert.throws(() => profiles.readHumanProfile(dir, 'c'.repeat(64)), /profile path/, 'a symlinked profile is still refused');
   chmodSync(dir, 0o700);
   signal.abort();
   profiles.writeHumanProfile(dir, cid, { name: 'Disposed' });
-  assert.equal(observed.length, 1, 'aborted profile owner releases observation');
+  assert.equal(observed.length, 3, 'aborted profile owner releases observation');
 } finally { signal.abort(); rmSync(dir, { recursive: true, force: true }); }
 console.log('resource-views: committed profile observation passed');
 
