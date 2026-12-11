@@ -15,11 +15,11 @@ assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: candidateDir,
   'runtime SDK candidate worktree must be clean');
 
 const sdkEntry = join(candidateDir, 'dist', 'index.js');
-const cliEntry = join(candidateDir, 'packages', 'cli', 'dist', 'cli.js');
-assert.ok(existsSync(sdkEntry) && existsSync(cliEntry),
-  'build the exact SDK candidate and its CLI workspace before this integration gate');
+const daemonEntry = join(candidateDir, 'packages', 'daemon', 'dist', 'cli.js');
+assert.ok(existsSync(sdkEntry) && existsSync(daemonEntry),
+  'build the exact SDK candidate and its daemon workspace before this integration gate');
 
-const daemon = await startHarnessDaemon('runtime-catalog-reopen', { sdkEntry, cliEntry });
+const daemon = await startHarnessDaemon('runtime-catalog-reopen', { sdkEntry, cliEntry: daemonEntry });
 const appState = mkdtempSync(join(tmpdir(), 'messenger-runtime-catalog-app-'));
 const publicOrigin = 'http://messenger.test';
 let server;
