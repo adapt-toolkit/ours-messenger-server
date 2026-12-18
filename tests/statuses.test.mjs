@@ -460,3 +460,25 @@ try {
 } finally {
   server.close();
 }
+
+{
+  const root = mkdtempSync(join('.test-artifacts', 'telegram-'));
+  const original = globalThis.fetch;
+  try {
+    const sent = [];
+    globalThis.fetch = async (_, init) => { sent.push(JSON.parse(init.body)); return Response.json({ok:true}); };
+    new MessengerStatusStore(root, OWNER).setTelegram({route:'private',revision:'r1',workspace:'https://app.test/workspace/a'});
+    const store = new MessengerStatusStore(root, OWNER);
+    const author = { cid: AGENT, identity: AGENT_NAME };
+    const input = {kind:'question',title:'Ready?',body:'details',interaction:{mode:'text'}};
+    const {status} = store.publish(author,input,'wire-telegram');
+    store.publish(author,input,'wire-telegram');
+    assert.equal(sent.length,1);
+    assert.ok(sent[0].text.includes(status.status_id));
+    assert.equal(store.get(status.status_id).notification_events,undefined);
+    assert.equal(listFeed(store,{kind:'global'}).total,0);
+    store.setTelegram();
+    store.publish(author,input,'wire-after');
+    assert.equal(listFeed(store,{kind:'global'}).total,1);
+  } finally { globalThis.fetch = original; rmSync(root,{recursive:true,force:true}); }
+}

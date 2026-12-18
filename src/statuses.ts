@@ -69,6 +69,7 @@ export type StatusNotificationEvent =
   | { op: 'resolve'; eventId: string };
 
 export interface StatusRecord {
+  telegram_only?: true;
   version: 1;
   status_id: string;
   source: 'messenger';
@@ -241,7 +242,7 @@ const seenResolves = (status: StatusRecord, revision: number): StatusNotificatio
   : Array.from({ length: Math.max(0, revision - (status.seen_notified ?? 0)) }, (_, index) =>
     ({ op: 'resolve' as const, eventId: statusEventId({ status_id: status.status_id, revision: (status.seen_notified ?? 0) + index + 1 }) }));
 const withEvents = (status: StatusRecord, events: StatusNotificationEvent[]): StatusRecord =>
-  events.length ? { ...status, notification_events: [...(status.notification_events ?? []), ...events] } : status;
+  !status.telegram_only && events.length ? { ...status, notification_events: [...(status.notification_events ?? []), ...events] } : status;
 const content = (r: Pick<StatusRecord, 'kind' | 'title' | 'body' | 'attachments' | 'interaction' | 'supersedes'>) =>
   JSON.stringify([r.kind, r.title, r.body, r.attachments, r.interaction ?? null, r.supersedes ?? null]);
 
@@ -274,13 +275,42 @@ export function subscribeStatuses(stateDir: string, ownerCid: string, onCommitte
   return dispose;
 }
 
+interface TelegramChannel { route: string; revision: string; workspace: string }
+
 export class MessengerStatusStore {
+  private channel?: TelegramChannel;
+  setTelegram(channel?: TelegramChannel) {
+    writeDurably(join(this.dir, '.telegram'), JSON.stringify(channel ?? null));
+    this.channel = channel;
+  }
+
+  private async sendTelegram(channel: TelegramChannel, status: StatusRecord) {
+    const action = status.kind === 'question';
+    const label = action ? 'Open Ours App to answer' : 'Open Ours App';
+    const link = '\n\n' + label + '\n' + channel.workspace + '/feed/agents/' + encodeURIComponent(status.author.address) + '/' + status.status_id;
+    const heading = (status.author.display_name || status.author.address) + ' · ' + status.kind + '\n' + status.title;
+    const content = action ? heading : heading + '\n' + status.body;
+    const max = 4000 - link.length;
+    const text = (content.length > max ? content.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '') + '…' : content) + link;
+    try {
+      const base = process.env.OURS_TG_CONTROL_URL || 'http://127.0.0.1:3051';
+      const response = await fetch(base + '/statuses', { method: 'POST', signal: AbortSignal.timeout(15000),
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ route: channel.route, expectedRevision: channel.revision, text }) });
+      if (!response.ok || !(await response.json() as { ok?: boolean }).ok) throw Error();
+    } catch {
+      console.warn('Telegram status delivery failed. Check the connector and reconnect Assistant in Settings.');
+    }
+  }
+
   readonly dir: string;
   private readonly ingestDir: string;
   private readonly listeners = new Set<() => void>();
 
   constructor(stateDir: string, ownerCid: string) {
     this.dir = statusesDirFor(stateDir, ownerCid);
+    try { this.channel = JSON.parse(readFileSync(join(this.dir, '.telegram'), 'utf8')) ?? undefined; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     this.ingestDir = join(this.dir, '.ingest');
     mkdirSync(this.ingestDir, { recursive: true, mode: 0o700 });
   }
@@ -392,8 +422,11 @@ export class MessengerStatusStore {
     }
     // The new question is durable first: a crash before the older one closes leaves both open, and the replay of the
     // same command (same ID) closes the older one before it reports success.
+    const channel = this.channel;
+    if (channel) record.telegram_only = true;
     const published = withEvents(record, [sendEvent(record)]);
     this.write(published);
+    if (channel) void this.sendTelegram(channel, published);
     const superseded = this.closeSuperseded(published, at);
     this.changed();
     return { status: published, replayed: false, ...(superseded ? { superseded } : {}) };
@@ -586,7 +619,7 @@ export function publicStatus(status: StatusRecord) {
 export function listFeed(store: MessengerStatusStore, scope: FeedScope, options: { after?: string; limit?: number; eligible?: boolean } = {}) {
   const limit = options.limit ?? 100;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > FEED_PAGE_MAX) throw new StatusError('invalid_request', `limit must be 1-${FEED_PAGE_MAX}`);
-  const scoped = store.list().filter(status => scope.kind === 'global' || status.author.address === scope.author).map(feedItem)
+  const scoped = store.list().filter(status => !status.telegram_only && (scope.kind === 'global' || status.author.address === scope.author)).map(feedItem)
     .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.status_id.localeCompare(b.status_id));
   let from = 0;
   if (options.after !== undefined) {
