@@ -278,10 +278,12 @@ export function subscribeStatuses(stateDir: string, ownerCid: string, onCommitte
 interface TelegramChannel { route: string; revision: string; workspace: string }
 
 export class MessengerStatusStore {
-  private channel?: TelegramChannel;
+  private channel?: TelegramChannel & { failedAt?: string };
+  telegramFailure(): string | null { return this.channel?.failedAt ?? null; }
   setTelegram(channel?: TelegramChannel) {
-    writeDurably(join(this.dir, '.telegram'), JSON.stringify(channel ?? null));
-    this.channel = channel;
+    const next = channel && { route: channel.route, revision: channel.revision, workspace: channel.workspace };
+    writeDurably(join(this.dir, '.telegram'), JSON.stringify(next ?? null));
+    this.channel = next;
   }
 
   private async sendTelegram(channel: TelegramChannel, status: StatusRecord) {
@@ -299,7 +301,12 @@ export class MessengerStatusStore {
         body: JSON.stringify({ route: channel.route, expectedRevision: channel.revision, text }) });
       if (!response.ok || !(await response.json() as { ok?: boolean }).ok) throw Error();
     } catch {
+      // A late failure must not replace a newer pairing or undo the Owner turning delivery off.
+      if (this.channel !== channel) return;
+      this.channel.failedAt = new Date().toISOString();
       console.warn('Telegram status delivery failed. Check the connector and reconnect Assistant in Settings.');
+      try { writeDurably(join(this.dir, '.telegram'), JSON.stringify(this.channel)); }
+      catch { console.warn('Could not save Telegram delivery error.'); }
     }
   }
 
