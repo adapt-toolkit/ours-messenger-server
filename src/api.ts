@@ -693,7 +693,7 @@ const ROUTES: Record<string, Handler> = {
   'GET /api/contacts/:contact/commands': async ({ client, deps, params }) => projectCommandResource(client, deps, params),
 
   // ---- external agents' statuses (canonical here; Fleet agents' statuses stay in Fleet) -------------------------
-  'GET /api/status-telegram': async ({ deps }) => ({ failedAt: statusService(deps).store.telegramFailure() }),
+  'GET /api/status-telegram': async ({ deps }) => statusService(deps).store.telegramSettings(),
   'POST /api/status-telegram': async ({ deps, body }) => {
     if (!deps.statuses) return { enabled: false };
     const { route, revision, workspace } = body;
@@ -704,7 +704,7 @@ const ROUTES: Record<string, Handler> = {
         throw bad('Expected a Telegram chat, revision and workspace URL');
       deps.statuses.store.setTelegram({ route, revision, workspace });
     }
-    return { enabled: route !== null };
+    return deps.statuses.store.telegramSettings();
   },
   'GET /api/statuses': async ({ deps, query }) => {
     const extra = [...query.keys()].filter(key => !['scope', 'agent', 'after', 'limit', 'filter'].includes(key) || query.getAll(key).length !== 1);

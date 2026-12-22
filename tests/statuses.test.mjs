@@ -477,7 +477,8 @@ try {
     assert.ok(sent[0].text.includes(status.status_id));
     assert.equal(store.get(status.status_id).notification_events,undefined);
     assert.equal(listFeed(store,{kind:'global'}).total,0);
-    assert.equal(store.telegramFailure(),null);
+    assert.deepEqual(store.telegramSettings(), { enabled:true, failedAt:null,
+      channel:{route:'private',revision:'r1',workspace:'https://app.test/workspace/a'} });
     globalThis.fetch = async () => Response.json({error:'private connector detail'},{status:409});
     const failed = store.publish(author,input,'wire-failed').status;
     await new Promise(resolve => setImmediate(resolve));
@@ -493,6 +494,7 @@ try {
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(new MessengerStatusStore(root,OWNER).telegramFailure(),null);
     store.setTelegram();
+    assert.deepEqual(store.telegramSettings(), {enabled:false,failedAt:null,channel:null});
     store.publish(author,input,'wire-after');
     assert.equal(listFeed(store,{kind:'global'}).total,1);
   } finally { globalThis.fetch = original; rmSync(root,{recursive:true,force:true}); }
