@@ -693,6 +693,7 @@ const ROUTES: Record<string, Handler> = {
   'GET /api/contacts/:contact/commands': async ({ client, deps, params }) => projectCommandResource(client, deps, params),
 
   // ---- external agents' statuses (canonical here; Fleet agents' statuses stay in Fleet) -------------------------
+  'GET /api/status-telegram': async ({ deps }) => ({ failedAt: statusService(deps).store.telegramFailure() }),
   'POST /api/status-telegram': async ({ deps, body }) => {
     if (!deps.statuses) return { enabled: false };
     const { route, revision, workspace } = body;
