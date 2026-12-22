@@ -113,6 +113,8 @@ class HttpError extends Error {
 
 const bad = (m: string) => new HttpError(400, m);
 
+// With typed commands disabled there are no external statuses. Fleet can still route its own.
+const noExternalStatuses = { supported: false, enabled: false, channel: null, failedAt: null };
 function statusService(deps: ApiDeps): StatusService {
   if (!deps.statuses) throw new HttpError(404, 'Agent statuses are unavailable (typed commands are disabled)');
   return deps.statuses;
@@ -693,9 +695,9 @@ const ROUTES: Record<string, Handler> = {
   'GET /api/contacts/:contact/commands': async ({ client, deps, params }) => projectCommandResource(client, deps, params),
 
   // ---- external agents' statuses (canonical here; Fleet agents' statuses stay in Fleet) -------------------------
-  'GET /api/status-telegram': async ({ deps }) => ({ failedAt: statusService(deps).store.telegramFailure() }),
+  'GET /api/status-telegram': async ({ deps }) => deps.statuses?.store.telegramSettings() ?? noExternalStatuses,
   'POST /api/status-telegram': async ({ deps, body }) => {
-    if (!deps.statuses) return { enabled: false };
+    if (!deps.statuses) return noExternalStatuses;
     const { route, revision, workspace } = body;
     if (route === null) deps.statuses.store.setTelegram();
     else {
@@ -704,7 +706,7 @@ const ROUTES: Record<string, Handler> = {
         throw bad('Expected a Telegram chat, revision and workspace URL');
       deps.statuses.store.setTelegram({ route, revision, workspace });
     }
-    return { enabled: route !== null };
+    return deps.statuses.store.telegramSettings();
   },
   'GET /api/statuses': async ({ deps, query }) => {
     const extra = [...query.keys()].filter(key => !['scope', 'agent', 'after', 'limit', 'filter'].includes(key) || query.getAll(key).length !== 1);

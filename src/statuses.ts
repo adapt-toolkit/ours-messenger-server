@@ -280,6 +280,13 @@ interface TelegramChannel { route: string; revision: string; workspace: string }
 export class MessengerStatusStore {
   private channel?: TelegramChannel & { failedAt?: string };
   telegramFailure(): string | null { return this.channel?.failedAt ?? null; }
+  telegramSettings() {
+    const channel = this.channel;
+    return {
+      enabled: !!channel, failedAt: this.telegramFailure(),
+      channel: channel ? { route: channel.route, revision: channel.revision, workspace: channel.workspace } : null,
+    };
+  }
   setTelegram(channel?: TelegramChannel) {
     const next = channel && { route: channel.route, revision: channel.revision, workspace: channel.workspace };
     writeDurably(join(this.dir, '.telegram'), JSON.stringify(next ?? null));
