@@ -190,6 +190,10 @@ async function rawRequest(method, url, body, activeDeps = deps) {
   return res;
 }
 
+const unsupported = { supported: false, enabled: false, channel: null, failedAt: null };
+assert.deepEqual(await request('GET', '/api/status-telegram'), unsupported);
+assert.deepEqual(await request('POST', '/api/status-telegram', { route: 'dm' }), unsupported);
+
 const page = await request('GET', '/api/conversations/Peer/page?limit=2');
 assert.equal(page.total, 8);
 assert.equal(page.unread, 3);

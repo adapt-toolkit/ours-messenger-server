@@ -113,6 +113,8 @@ class HttpError extends Error {
 
 const bad = (m: string) => new HttpError(400, m);
 
+// With typed commands disabled there are no external statuses. Fleet can still route its own.
+const noExternalStatuses = { supported: false, enabled: false, channel: null, failedAt: null };
 function statusService(deps: ApiDeps): StatusService {
   if (!deps.statuses) throw new HttpError(404, 'Agent statuses are unavailable (typed commands are disabled)');
   return deps.statuses;
@@ -693,9 +695,9 @@ const ROUTES: Record<string, Handler> = {
   'GET /api/contacts/:contact/commands': async ({ client, deps, params }) => projectCommandResource(client, deps, params),
 
   // ---- external agents' statuses (canonical here; Fleet agents' statuses stay in Fleet) -------------------------
-  'GET /api/status-telegram': async ({ deps }) => statusService(deps).store.telegramSettings(),
+  'GET /api/status-telegram': async ({ deps }) => deps.statuses?.store.telegramSettings() ?? noExternalStatuses,
   'POST /api/status-telegram': async ({ deps, body }) => {
-    if (!deps.statuses) return { enabled: false };
+    if (!deps.statuses) return noExternalStatuses;
     const { route, revision, workspace } = body;
     if (route === null) deps.statuses.store.setTelegram();
     else {
