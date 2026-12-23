@@ -298,7 +298,8 @@ export class MessengerStatusStore {
     const label = action ? 'Open Ours App to answer' : 'Open Ours App';
     const link = '\n\n' + label + '\n' + channel.workspace + '/feed/agents/' + encodeURIComponent(status.author.address) + '/' + status.status_id;
     const heading = (status.author.display_name || status.author.address) + ' · ' + status.kind + '\n' + status.title;
-    const content = action ? heading : heading + '\n' + status.body;
+    const choices = status.interaction?.options?.map(option => '• ' + option.label + (option.recommended ? ' (recommended)' : '')) ?? [];
+    const content = [heading, status.body, ...choices].filter(Boolean).join('\n');
     const max = 4000 - link.length;
     const text = (content.length > max ? content.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '') + '…' : content) + link;
     try {
@@ -538,7 +539,7 @@ export class MessengerStatusStore {
   markSeen(statusId: string, revision: number): StatusRecord {
     const current = this.require(statusId);
     const awaiting = current.kind === 'question' && current.state === 'active' && !current.answer;
-    if (awaiting || revision !== current.revision || (current.seen_revision ?? 0) >= revision) return current;
+    if (current.telegram_only || awaiting || revision !== current.revision || (current.seen_revision ?? 0) >= revision) return current;
     // Seeing an update or alert reads its notification too (that status's own rows, by event ID), so the
     // Notifications screen and unread totals follow the feed. A question is resolved by its answer or end instead.
     const seen = withEvents({ ...current, seen_revision: revision, seen_notified: revision }, seenResolves(current, revision));
@@ -577,8 +578,8 @@ export class MessengerStatusStore {
 
 /** An open question the Owner has not answered yet. */
 export const statusAwaitsOwner = (status: StatusRecord) => status.kind === 'question' && status.state === 'active' && !status.answer;
-/** An open question stays unseen until it is answered or ends; anything else is seen once its revision was displayed. */
-export const statusSeen = (status: StatusRecord) => !statusAwaitsOwner(status) && (status.seen_revision ?? 0) >= status.revision;
+/** An open question stays unseen until it is answered or ends; Telegram notifications count as seen for all other items. */
+export const statusSeen = (status: StatusRecord) => !statusAwaitsOwner(status) && (status.telegram_only === true || (status.seen_revision ?? 0) >= status.revision);
 
 export interface FeedItem {
   source: 'messenger';
@@ -633,7 +634,7 @@ export function publicStatus(status: StatusRecord) {
 export function listFeed(store: MessengerStatusStore, scope: FeedScope, options: { after?: string; limit?: number; eligible?: boolean } = {}) {
   const limit = options.limit ?? 100;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > FEED_PAGE_MAX) throw new StatusError('invalid_request', `limit must be 1-${FEED_PAGE_MAX}`);
-  const scoped = store.list().filter(status => !status.telegram_only && (scope.kind === 'global' || status.author.address === scope.author)).map(feedItem)
+  const scoped = store.list().filter(status => scope.kind === 'global' || status.author.address === scope.author).map(feedItem)
     .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.status_id.localeCompare(b.status_id));
   let from = 0;
   if (options.after !== undefined) {

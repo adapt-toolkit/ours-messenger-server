@@ -470,13 +470,23 @@ try {
     new MessengerStatusStore(root, OWNER).setTelegram({route:'private',revision:'r1',workspace:'https://app.test/workspace/a'});
     const store = new MessengerStatusStore(root, OWNER);
     const author = { cid: AGENT, identity: AGENT_NAME };
-    const input = {kind:'question',title:'Ready?',body:'details',interaction:{mode:'text'}};
+    const input = {kind:'question',title:'Ready?',body:'Which environment?',interaction:{mode:'single',options:[{id:'dev',label:'Development'},{id:'prod',label:'Production'}]}};
     const {status} = store.publish(author,input,'wire-telegram');
     store.publish(author,input,'wire-telegram');
     assert.equal(sent.length,1);
     assert.ok(sent[0].text.includes(status.status_id));
     assert.equal(store.get(status.status_id).notification_events,undefined);
-    assert.equal(listFeed(store,{kind:'global'}).total,0);
+    assert.match(sent[0].text,/Which environment\?[\s\S]*Development[\s\S]*Production[\s\S]*Open Ours App to answer/);
+    const info = store.publish(author,{kind:'update',title:'Ready',body:'Done'},'wire-info').status;
+    const pending = () => listFeed(store,{kind:'global'},{eligible:true}).items.map(i=>i.status_id);
+    assert.deepEqual(pending(),[status.status_id]);
+    assert.equal(listFeed(store,{kind:'global'}).total,2);
+    assert.equal(store.get(info.status_id).notification_events,undefined);
+    store.markSeen(status.status_id,1);
+    assert.deepEqual(pending(),[status.status_id]);
+    store.answer(status.status_id,{expectedRevision:1,submissionId:'sub-telegram',selection:['dev']});
+    assert.deepEqual(pending(),[]);
+    assert.equal(store.get(status.status_id).notification_events,undefined);
     assert.deepEqual(store.telegramSettings(), { enabled:true, failedAt:null,
       channel:{route:'private',revision:'r1',workspace:'https://app.test/workspace/a'} });
     globalThis.fetch = async () => Response.json({error:'private connector detail'},{status:409});
@@ -487,7 +497,7 @@ try {
     assert.equal(new MessengerStatusStore(root,OWNER).telegramFailure(),failedAt);
     assert.equal(store.get(failed.status_id).state,'active');
     assert.equal(store.get(failed.status_id).notification_events,undefined);
-    assert.equal(listFeed(store,{kind:'global'}).total,0);
+    assert.deepEqual(pending(),[failed.status_id]);
     assert.doesNotMatch(readFileSync(join(store.dir,'.telegram'),'utf8'), /private connector detail|Ready/);
     store.publish(author,input,'wire-in-flight');
     store.setTelegram({route:'private',revision:'r2',workspace:'https://app.test/workspace/a'});
@@ -496,6 +506,7 @@ try {
     store.setTelegram();
     assert.deepEqual(store.telegramSettings(), {enabled:false,failedAt:null,channel:null});
     store.publish(author,input,'wire-after');
-    assert.equal(listFeed(store,{kind:'global'}).total,1);
+    assert.equal(listFeed(store,{kind:'global'}).total,5);
+    assert.equal(pending().length,3);
   } finally { globalThis.fetch = original; rmSync(root,{recursive:true,force:true}); }
 }
