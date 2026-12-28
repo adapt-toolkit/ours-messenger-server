@@ -22,6 +22,8 @@ const incoming = [
 ];
 const client = {
   currentIdentity: async () => ({ id: aid('messenger'), name: 'messenger', principalCid: SELF, address: `${aid('messenger')}@${SELF}`, type: 'application', temporary: false }),
+  listIdentities: async () => [{ id: aid('worker'), name: 'worker', type: 'agent', principalCid: SELF, address: `${aid('worker')}@${SELF}` }],
+  renameAgent: async ({ id, newName }) => { calls.push(['renameAgent', { id, newName }]); return { id, name: newName, previousName: 'worker' }; },
   listContacts: async () => ({ contacts, origins: {} }),
   listHistory: async (q) => { calls.push(['listHistory', q]); return { items: [], next_cursor: null }; },
   getHistorySummary: async (q) => { calls.push(['getHistorySummary', q]); return { total: 0, unread: 0 }; },
@@ -71,6 +73,16 @@ try {
   assert.equal((await get(`conversations/${encodeURIComponent('Support bot')}/page`)).status, 409);
   assert.equal((await get(`conversations/${encodeURIComponent(contacts[2].address)}/page`)).status, 200);
   contacts.pop();
+
+  // An own agent is renamed by its address; a name or somebody else's address renames nothing.
+  calls.length = 0;
+  const own = `${aid('worker')}@${SELF}`;
+  const renamed = await post('identities/rename', { address: own.toLowerCase(), name: 'worker @ home' });
+  assert.deepEqual(await renamed.json(), { id: aid('worker'), name: 'worker @ home' });
+  assert.deepEqual(calls, [['renameAgent', { id: aid('worker'), newName: 'worker @ home' }]]);
+  assert.equal((await post('identities/rename', { address: 'worker', name: 'x' })).status, 400);
+  assert.equal((await post('identities/rename', { address: contacts[0].address, name: 'x' })).status, 404);
+  assert.equal(calls.length, 1);
 
   // A CID-only peer route is gone; malformed addresses are refused.
   assert.equal((await get(`peers/${B}`)).status, 404);

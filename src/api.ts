@@ -955,6 +955,18 @@ const ROUTES: Record<string, Handler> = {
 
   'GET /api/identities': async ({ client }) => client.listIdentities(),
 
+  // Changes the name of one of this principal's agents. Its address stays the
+  // same and no contact is told, so nothing else here has to change with it.
+  'POST /api/identities/rename': async ({ client, body }) => {
+    const target = parseAddress(str(body, 'address'));
+    if (!target) throw bad('address must be a full agent address');
+    const address = formatAddress(target);
+    const own = (await client.listIdentities()).find((row) => row.address === address);
+    if (!own) throw new HttpError(404, 'no such agent on this computer');
+    const { id, name } = await client.renameAgent({ id: own.id, newName: str(body, 'name') });
+    return { id, name };
+  },
+
   'POST /api/identity/bio': async ({ client, body }) => {
     const bio = body.bio;
     if (typeof bio !== 'string') throw bad('bio must be a string (empty clears it)');
