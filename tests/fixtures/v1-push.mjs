@@ -17,7 +17,7 @@ let queue;
 try {
  await client.chooseIdentity({name:process.env.OURS_MESSENGER_IDENTITY,force:false});
  assert.equal((await client.currentIdentity()).address,identityCid);
- const page = await client.readNotificationPage(process.env.OURS_MESSENGER_IDENTITY,{since:0,signal:AbortSignal.timeout(5000)});
+ const page = await client.readNotificationPage(identityCid.slice(0,32),{since:0,signal:AbortSignal.timeout(5000)});
  const record = page.events.find(row=>row.event==='message_received' && row.wire_id===wireId);
  assert(record, 'Callback fixture must admit an actual authenticated daemon notification');
  assert.equal(`${record.sender_agent_id}@${record.sender_id}`,peerAddress);

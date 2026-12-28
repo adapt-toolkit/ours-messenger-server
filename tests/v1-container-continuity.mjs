@@ -16,7 +16,7 @@ const selection={endpoint,expectedInstanceId:daemonId,credentialPath,sessionMode
 const attach=()=>attachOursClient({...selection,leaseToken:randomUUID()});
 const defaults=(name,type='application')=>({name,type,bio:'Container continuity fixture'});
 const bindings=()=>JSON.parse(readFileSync(oursState+'/bindings.json','utf8'));
-const owner=()=>bindings().externalLeases.find(row=>row.identity==='MessengerContainer')?.token;
+const owner=()=>bindings().externalLeases.find(row=>row.agentId===address.slice(0,32))?.token;
 const cursor=()=>JSON.parse(readFileSync(appState+'/push.json','utf8')).identities[address].notificationCursor;
 const output=(stage,extra={})=>console.log(JSON.stringify({stage,...extra}));
 let broker,daemon,root,creator,sibling,peer,address,siblingAddress,observerAddress,peerAddress,originalOwner,previousCursor;

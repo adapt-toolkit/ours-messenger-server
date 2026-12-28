@@ -34,7 +34,7 @@ const selection = {endpoint, expectedInstanceId: daemonId, credentialPath, sessi
 const attach = () => attachOursClient({...selection, leaseToken: randomUUID()});
 const defaults = (name, type = 'application') => ({name, type, bio: 'Local messenger lifecycle fixture'});
 const bindings = () => JSON.parse(readFileSync(join(oursState, 'bindings.json'), 'utf8'));
-const owner = () => bindings().externalLeases.find(row => row.identity === 'MessengerV1')?.token;
+const owner = () => bindings().externalLeases.find(row => row.agentId === identityAddress.slice(0, 32))?.token;
 const cursor = cid => JSON.parse(readFileSync(join(messengerState, 'push.json'), 'utf8')).identities[cid].notificationCursor;
 let broker, daemon, messenger, root, creator, sibling, peer, stream, identityAddress, siblingAddress, observerAddress;
 let daemonUnavailable = false;
@@ -114,7 +114,7 @@ try {
  pass('real V1 daemon, pre-existing permanent messenger identity and independent fixture owners ready');
  await startMessenger();
  const ownerId = owner(); assert(ownerId);
- assert.equal(bindings().externalLeases.find(row => row.identity === 'MessengerV1').sessionMode, 'external');
+ assert.equal(bindings().externalLeases.find(row => row.agentId === identityAddress.slice(0, 32)).sessionMode, 'external');
  const shell = await fetch(base + '/'); assert.equal(shell.status, 200); assert((await shell.text()).includes('id="root"'));
  await assertPreserved(ownerId);
  pass('actual built messenger health/identity/web shell use explicit V1 HTTP ownership');
