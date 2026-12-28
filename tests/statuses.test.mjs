@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { aid } from './fixtures/agents.mjs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync, readdirSync } from 'node:fs';
@@ -12,8 +13,8 @@ import { subscribeStatuses } from '../src/statuses.ts';
 
 mkdirSync('.test-artifacts', { recursive: true });
 const OWNER = 'A'.repeat(64), AGENT = 'B'.repeat(64), OTHER = 'C'.repeat(64);
-const AGENT_NAME = 'agent', AGENT_ADDRESS = `${AGENT_NAME}@${AGENT}`;
-const identityOf = (cid) => cid === AGENT ? AGENT_NAME : 'other';
+const AGENT_ID = aid('agent'), AGENT_ADDRESS = `${AGENT_ID}@${AGENT}`;
+const identityOf = (cid) => cid === AGENT ? AGENT_ID : aid('other');
 
 /** The SDK surface the service uses: unread command rows, read-only history, consuming getMessages with handlers. */
 function fakeClient({ catalog = [] } = {}) {
@@ -23,7 +24,7 @@ function fakeClient({ catalog = [] } = {}) {
     sendBehaviour: async () => ({ kind: 'e2e', wireId: 'W-ANSWER' }),
     textBehaviour: async () => ({ kind: 'e2e', wireId: 'W-TEXT' }),
     deliver(wire, from, command, args, name = 'Agent B') {
-      history.set(wire, { wire_id: wire, direction: 'in', message_kind: 'command', from: { id: from, name }, peer: { id: from, name }, peer_identity: identityOf(from),
+      history.set(wire, { wire_id: wire, direction: 'in', message_kind: 'command', from: { id: from, name }, peer: { id: from, name }, peer_agent_id: identityOf(from),
         body: JSON.stringify({ command, arguments: args }) });
       unread.add(wire);
     },
@@ -34,7 +35,7 @@ function fakeClient({ catalog = [] } = {}) {
         if (!unread.delete(wire)) continue;
         const message = history.get(wire), payload = JSON.parse(message.body), handler = handlers.get(payload.command);
         let outcome = { ok: false, error: 'handler_failed' };
-        try { outcome = { ok: true, result: await handler(payload.arguments, { sender_cid: message.from.id, sender_identity: message.peer_identity, sender_name: message.from.name, request_wire_id: wire }) }; } catch {}
+        try { outcome = { ok: true, result: await handler(payload.arguments, { sender_cid: message.from.id, sender_agent_id: message.peer_agent_id, sender_name: message.from.name, request_wire_id: wire }) }; } catch {}
         results.push({ reply_to: wire, outcome });
       }
       return { messages: [], command_results: [], commands_handled: wire_ids.length, remaining: 0 };
@@ -95,11 +96,11 @@ try {
     assert.equal(status.author.address, AGENT_ADDRESS); assert.equal(status.author.display_name, 'Agent B');
     assert.equal(status.source, 'messenger'); assert.equal('task_id' in status, false); assert.equal(status.request_wire_id, 'W1');
     // Re-delivery of the same wire ID (e.g. the handler path after a crash) replays the recorded outcome.
-    assert.deepEqual(store.ingestPublish({ cid: AGENT, identity: AGENT_NAME }, question, 'W1'), { ok: true, status_id: status.status_id });
+    assert.deepEqual(store.ingestPublish({ cid: AGENT, agentId: AGENT_ID }, question, 'W1'), { ok: true, status_id: status.status_id });
     assert.equal(store.list().length, 1);
     // Durable before consumption: a crash after ingest but before getMessages replays the same result.
     client.deliver('W2', AGENT, PUBLISH_COMMAND, { kind: 'update', title: 'Build green', body: 'All tests pass' });
-    store.ingestPublish({ cid: AGENT, identity: AGENT_NAME, name: 'Agent B' }, { kind: 'update', title: 'Build green', body: 'All tests pass' }, 'W2');
+    store.ingestPublish({ cid: AGENT, agentId: AGENT_ID, name: 'Agent B' }, { kind: 'update', title: 'Build green', body: 'All tests pass' }, 'W2');
     await service.ingest();
     assert.equal(client.results[1].outcome.result.status_id, store.ingested('W2').outcome.status_id);
     assert.equal(store.list().length, 2);
@@ -136,7 +137,7 @@ try {
     const id = client.results[0].outcome.result.status_id;
     const answered = await service.answer(id, { expectedRevision: 1, submissionId: 'sub-00001', selection: ['pg'] });
     assert.equal(answered.status.answer.delivery.state, 'delivered'); assert.equal(answered.status.answer.delivery.wire_id, 'W-ANSWER');
-    assert.deepEqual(client.sent[0], { kind: 'command', contact: AGENT_ADDRESS, command: ANSWER_COMMAND,
+    assert.deepEqual(client.sent[0], { kind: 'command', address: AGENT_ADDRESS, command: ANSWER_COMMAND,
       arguments: { status_id: id, submission_id: 'sub-00001', question: 'Which database?', selection: ['pg'] } });
     assert.ok(outbox['entries'].some(e => e.operation === 'resolve' && e.value.eventId === `status:${id}:1`));
     // Same submission replays; a different one loses.
@@ -259,8 +260,8 @@ try {
   // --- statuses seen before seeing read their notification: one resolve each, by event ID, once ---
   {
     const { store, outbox } = await setup();
-    const { status: old } = store.publish({ cid: AGENT, identity: AGENT_NAME, name: 'Agent B' }, { kind: 'alert', title: 'Old', body: 'b' }, 'W-OLD');
-    const { status: q } = store.publish({ cid: AGENT, identity: AGENT_NAME, name: 'Agent B' }, { kind: 'question', title: 'Q', body: 'b', interaction: { mode: 'text' } }, 'W-Q');
+    const { status: old } = store.publish({ cid: AGENT, agentId: AGENT_ID, name: 'Agent B' }, { kind: 'alert', title: 'Old', body: 'b' }, 'W-OLD');
+    const { status: q } = store.publish({ cid: AGENT, agentId: AGENT_ID, name: 'Agent B' }, { kind: 'question', title: 'Q', body: 'b', interaction: { mode: 'text' } }, 'W-Q');
     // As a Messenger before this change stored it: seen, no pending events, no link.
     store['write']({ ...store.get(old.status_id), seen_revision: 1, notification_events: undefined });
     store['write']({ ...store.get(q.status_id), notification_events: undefined });
@@ -299,40 +300,40 @@ try {
     const dir = mkdtempSync(join('.test-artifacts', 'statuses-crash-'));
     const store = new MessengerStatusStore(dir, OWNER);
     // (1) The status is durable but its ingest record is not (crash between the two writes), no request_key.
-    const first = store.publish({ cid: AGENT, identity: AGENT_NAME, name: 'Agent B' }, question, 'wire-one');
+    const first = store.publish({ cid: AGENT, agentId: AGENT_ID, name: 'Agent B' }, question, 'wire-one');
     const reopened = new MessengerStatusStore(dir, OWNER);
     assert.equal(reopened.ingested('wire-one'), undefined);
-    const replay = reopened.ingestPublish({ cid: AGENT, identity: AGENT_NAME, name: 'Agent B' }, question, 'wire-one');
+    const replay = reopened.ingestPublish({ cid: AGENT, agentId: AGENT_ID, name: 'Agent B' }, question, 'wire-one');
     assert.deepEqual(replay, { ok: true, status_id: first.status.status_id });
     assert.equal(reopened.list().length, 1, 'no second question');
     assert.equal(reopened.get(first.status.status_id).notification_events.filter(e => e.op === 'send').length, 1, 'no second push');
     // The same arguments in a DIFFERENT message are a different status (wire-bound identity, not content-bound).
-    reopened.ingestPublish({ cid: AGENT, identity: AGENT_NAME }, question, 'wire-two');
+    reopened.ingestPublish({ cid: AGENT, agentId: AGENT_ID }, question, 'wire-two');
     assert.equal(reopened.list().length, 2);
     // Another author's same wire ID cannot collide with or replay this author's status.
-    const foreign = reopened.ingestPublish({ cid: OTHER, identity: 'other' }, question, 'wire-three');
-    assert.equal(reopened.get(foreign.status_id).author.address, `other@${OTHER}`);
+    const foreign = reopened.ingestPublish({ cid: OTHER, agentId: aid('other') }, question, 'wire-three');
+    assert.equal(reopened.get(foreign.status_id).author.address, `${aid('other')}@${OTHER}`);
 
     // (2) The replacement is durable, the older question is not yet closed, and no ingest record (crash in publish).
-    const older = reopened.publish({ cid: AGENT, identity: AGENT_NAME }, { ...question, title: 'Older' }, 'wire-older').status;
+    const older = reopened.publish({ cid: AGENT, agentId: AGENT_ID }, { ...question, title: 'Older' }, 'wire-older').status;
     const olderFile = join(reopened.dir, `${older.status_id}.json`), olderBefore = readFileSync(olderFile, 'utf8');
     const replacementArgs = { ...question, title: 'Replacement', supersedes: older.status_id };
-    const replacement = reopened.publish({ cid: AGENT, identity: AGENT_NAME }, replacementArgs, 'wire-replacement').status;
+    const replacement = reopened.publish({ cid: AGENT, agentId: AGENT_ID }, replacementArgs, 'wire-replacement').status;
     writeFileSync(olderFile, olderBefore);   // the exact boundary state: older still active
     const again = new MessengerStatusStore(dir, OWNER);
     assert.equal(again.get(older.status_id).state, 'active');
-    const recovered = again.ingestPublish({ cid: AGENT, identity: AGENT_NAME }, replacementArgs, 'wire-replacement');
+    const recovered = again.ingestPublish({ cid: AGENT, agentId: AGENT_ID }, replacementArgs, 'wire-replacement');
     assert.deepEqual(recovered, { ok: true, status_id: replacement.status_id });
     assert.equal(again.get(older.status_id).state, 'closed', 'the replay closes the superseded question before success');
     assert.equal(again.get(older.status_id).closed.superseded_by, replacement.status_id);
     assert.ok(again.get(older.status_id).notification_events.some(e => e.op === 'resolve'));
     // The same with request_key (the request_key identity path).
-    const older2 = again.publish({ cid: AGENT, identity: AGENT_NAME }, { ...question, title: 'Older2' }, 'wire-o2').status;
+    const older2 = again.publish({ cid: AGENT, agentId: AGENT_ID }, { ...question, title: 'Older2' }, 'wire-o2').status;
     const older2File = join(again.dir, `${older2.status_id}.json`), older2Before = readFileSync(older2File, 'utf8');
     const keyed = { ...question, title: 'Keyed', supersedes: older2.status_id, request_key: 'replace-1' };
-    again.publish({ cid: AGENT, identity: AGENT_NAME }, keyed, 'wire-k1');
+    again.publish({ cid: AGENT, agentId: AGENT_ID }, keyed, 'wire-k1');
     writeFileSync(older2File, older2Before);
-    const keyedReplay = new MessengerStatusStore(dir, OWNER).ingestPublish({ cid: AGENT, identity: AGENT_NAME }, keyed, 'wire-k1');
+    const keyedReplay = new MessengerStatusStore(dir, OWNER).ingestPublish({ cid: AGENT, agentId: AGENT_ID }, keyed, 'wire-k1');
     assert.equal(keyedReplay.ok, true);
     assert.equal(new MessengerStatusStore(dir, OWNER).get(older2.status_id).state, 'closed');
     console.log('crash boundaries: same-wire replay never duplicates and completes a pending supersede before success');
@@ -348,7 +349,7 @@ try {
     const client = fakeClient();
     const service = new StatusService(store, client, outbox);
     await service.start();
-    const status = store.publish({ cid: AGENT, identity: AGENT_NAME }, { kind: 'update', title: 'Quiet', body: 'x' }, 'wire-quiet').status;
+    const status = store.publish({ cid: AGENT, agentId: AGENT_ID }, { kind: 'update', title: 'Quiet', body: 'x' }, 'wire-quiet').status;
     assert.deepEqual(admitted, [], 'refused while the outbox is full');
     assert.equal(store.get(status.status_id).notification_events.length, 1, 'the refused event stays durable on the status');
     capacity = true;
@@ -365,13 +366,13 @@ try {
   // --- a status command is pushed as its status only, never also as a raw chat message ---
   {
     const dir = mkdtempSync(join('.test-artifacts', 'statuses-producer-'));
-    const history = { W_CMD: { wire_id: 'W_CMD', direction: 'in', message_kind: 'command', text: '{}', peer: { id: AGENT, name: 'Agent' }, peer_identity: AGENT_NAME,
+    const history = { W_CMD: { wire_id: 'W_CMD', direction: 'in', message_kind: 'command', text: '{}', peer: { id: AGENT, name: 'Agent' }, peer_agent_id: AGENT_ID,
       body: JSON.stringify({ command: PUBLISH_COMMAND, arguments: {} }) },
-      W_TXT: { wire_id: 'W_TXT', direction: 'in', message_kind: 'text', text: 'hello', body: 'hello', peer: { id: AGENT, name: 'Agent' }, peer_identity: AGENT_NAME } };
+      W_TXT: { wire_id: 'W_TXT', direction: 'in', message_kind: 'text', text: 'hello', body: 'hello', peer: { id: AGENT, name: 'Agent' }, peer_agent_id: AGENT_ID } };
     const producer = new MessengerNotificationProducer(dir, config, OWNER, { getHistoryItem: async ({ wire_id }) => history[wire_id] }, () => {});
     accepted.length = 0;
-    producer.admit({ event: 'message_received', sender_id: AGENT, sender_identity: AGENT_NAME, wire_id: 'W_CMD' });
-    producer.admit({ event: 'message_received', sender_id: AGENT, sender_identity: AGENT_NAME, wire_id: 'W_TXT' });
+    producer.admit({ event: 'message_received', sender_id: AGENT, sender_agent_id: AGENT_ID, wire_id: 'W_CMD' });
+    producer.admit({ event: 'message_received', sender_id: AGENT, sender_agent_id: AGENT_ID, wire_id: 'W_TXT' });
     // admit() prompts a pass per arrival; the second arrival runs in a follow-up pass.
     for (let i = 0; i < 50 && producer.outbox['entries'].length; i++) { await producer.outbox.drain(); await new Promise(r => setTimeout(r, 20)); }
     assert.equal(producer.outbox['entries'].length, 0);
@@ -388,10 +389,10 @@ try {
     const { dir, store } = await setup();
     const controller = new AbortController(); let notified = 0;
     subscribeStatuses(dir, OWNER, () => notified++, controller.signal);
-    store.publish({ cid: AGENT, identity: AGENT_NAME }, { kind: 'update', title: 'x', body: 'y' }, 'W-LIVE');
+    store.publish({ cid: AGENT, agentId: AGENT_ID }, { kind: 'update', title: 'x', body: 'y' }, 'W-LIVE');
     assert.equal(notified, 1);
     controller.abort();
-    store.publish({ cid: AGENT, identity: AGENT_NAME }, { kind: 'update', title: 'x2', body: 'y' }, 'W-LIVE2');
+    store.publish({ cid: AGENT, agentId: AGENT_ID }, { kind: 'update', title: 'x2', body: 'y' }, 'W-LIVE2');
     assert.equal(notified, 1, 'an aborted view is no longer notified');
     console.log('statuses are a live resource re-projected after each commit');
   }
@@ -401,7 +402,7 @@ try {
     const { store, client, service } = await setup();
     const files = new Map();
     const file = (wire, from, direction, filename = 'photo.jpg', mime = 'image/jpeg') =>
-      files.set(wire, { wire_id: wire, from: { id: from, name: 'x' }, peer_identity: identityOf(from), direction, filename, mime, size: 1234, sha256: 'a'.repeat(64) });
+      files.set(wire, { wire_id: wire, from: { id: from, name: 'x' }, peer_agent_id: identityOf(from), direction, filename, mime, size: 1234, sha256: 'a'.repeat(64) });
     client.getFileInfo = async ({ wire_id }) => files.get(wire_id) ?? null;
     file('F-MINE', AGENT, 'in'); file('F-OTHER', OTHER, 'in'); file('F-OWNER', OWNER, 'out', 'owner.pdf', 'application/pdf');
     await service.start();
@@ -432,7 +433,7 @@ try {
     const before = store.list().length;
     // A refused command stays refused, also once the file arrives; a NEW command then publishes.
     file('F-LATER', AGENT, 'in', 'late.md', 'text/markdown');
-    assert.deepEqual(store.ingestPublish({ cid: AGENT, identity: AGENT_NAME }, update([{ id: 'F-LATER' }]), 'A7'), store.ingested('A7').outcome);
+    assert.deepEqual(store.ingestPublish({ cid: AGENT, agentId: AGENT_ID }, update([{ id: 'F-LATER' }]), 'A7'), store.ingested('A7').outcome);
     assert.equal(store.ingested('A7').outcome.code, 'attachment_not_received');
     client.deliver('A8', AGENT, PUBLISH_COMMAND, update([{ id: 'F-LATER' }]));
     await service.ingest();
@@ -440,13 +441,13 @@ try {
     assert.equal(store.list().length, before + 1);
     // The advertised handler path resolves the same way as background ingest.
     const handler = client.handlers.get(PUBLISH_COMMAND);
-    const viaHandler = await handler(update([{ id: 'F-OTHER' }]), { sender_cid: AGENT, sender_identity: AGENT_NAME, sender_name: 'Agent B', request_wire_id: 'A9' });
+    const viaHandler = await handler(update([{ id: 'F-OTHER' }]), { sender_cid: AGENT, sender_agent_id: AGENT_ID, sender_name: 'Agent B', request_wire_id: 'A9' });
     assert.equal(viaHandler.error.code, 'attachment_invalid');
     // An unknown attachment field is refused, not silently dropped.
-    const extra = await handler(update([{ id: 'F-MINE', url: 'https://example.invalid/x' }]), { sender_cid: AGENT, sender_identity: AGENT_NAME, sender_name: 'Agent B', request_wire_id: 'A11' });
+    const extra = await handler(update([{ id: 'F-MINE', url: 'https://example.invalid/x' }]), { sender_cid: AGENT, sender_agent_id: AGENT_ID, sender_name: 'Agent B', request_wire_id: 'A11' });
     assert.equal(extra.error.code, 'attachment_invalid');
     assert.match(extra.error.message, /attachments\[0\]\.url/);
-    const okHandler = await handler(update([{ id: 'F-MINE' }]), { sender_cid: AGENT, sender_identity: AGENT_NAME, sender_name: 'Agent B', request_wire_id: 'A10' });
+    const okHandler = await handler(update([{ id: 'F-MINE' }]), { sender_cid: AGENT, sender_agent_id: AGENT_ID, sender_name: 'Agent B', request_wire_id: 'A10' });
     assert.match(okHandler.status_id, /^st_/);
     // The advertised schema names the attachment shape.
     const schema = client.advertised.find(c => c.name === PUBLISH_COMMAND).input_schema.properties.attachments;
@@ -469,7 +470,7 @@ try {
     globalThis.fetch = async (_, init) => { sent.push(JSON.parse(init.body)); return Response.json({ok:true}); };
     new MessengerStatusStore(root, OWNER).setTelegram({route:'private',revision:'r1',workspace:'https://app.test/workspace/a'});
     const store = new MessengerStatusStore(root, OWNER);
-    const author = { cid: AGENT, identity: AGENT_NAME };
+    const author = { cid: AGENT, agentId: AGENT_ID };
     const input = {kind:'question',title:'Ready?',body:'Which environment?',interaction:{mode:'single',options:[{id:'dev',label:'Development'},{id:'prod',label:'Production'}]}};
     const {status} = store.publish(author,input,'wire-telegram');
     store.publish(author,input,'wire-telegram');

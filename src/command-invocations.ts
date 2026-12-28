@@ -6,7 +6,7 @@ import type { JsonValue } from '@ours.network/sdk';
 export type InvocationStatus = 'indeterminate' | 'accepted' | 'pending' | 'failed';
 export interface InvocationRecord {
   readonly invocation_id: string;
-  readonly recipient_cid: string; // the recipient ADDRESS name@<principal CID> (field name kept for clients)
+  readonly recipient_cid: string; // the recipient ADDRESS <agentId>@<principalCid> (field name kept for clients)
   readonly payload_fingerprint: string;
   readonly command: string;
   readonly catalog_fingerprint: string;

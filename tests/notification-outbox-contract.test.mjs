@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { aid } from './fixtures/agents.mjs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -14,7 +15,7 @@ const server = createServer(async (req, res) => {
 }); server.listen(0, '127.0.0.1'); await once(server, 'listening');
 const config = { origin: `http://127.0.0.1:${server.address().port}`, token: 'p'.repeat(40) };
 // Notification contacts are addresses name@<principal CID>.
-const PEER = `alice@${'C'.repeat(64)}`, GONE = `gone@${'C'.repeat(64)}`;
+const PEER = `${aid('alice')}@${'C'.repeat(64)}`, GONE = `${aid('gone')}@${'C'.repeat(64)}`;
 const project = async (_value, eventId) => ({ eventId, title: 'Alice', body: 'Hello', target: { kind: 'contact', contactId: PEER } });
 const outboxes = [];
 try {
@@ -104,7 +105,7 @@ try {
       chmodSync(locked, 0o500);
       try {
         const sent = seen.length;
-        assert.throws(() => producer.admit({ event: 'message_received', sender_id: 'A'.repeat(64), sender_identity: 'agent', wire_id: 'UNPERSISTED' }));
+        assert.throws(() => producer.admit({ event: 'message_received', sender_id: 'A'.repeat(64), sender_agent_id: aid('agent'), wire_id: 'UNPERSISTED' }));
         await until(() => false, 300);
         assert.equal(seen.length, sent, 'a failed persist sends nothing');
       } finally { chmodSync(locked, 0o700); }

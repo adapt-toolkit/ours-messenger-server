@@ -20,7 +20,7 @@ try {
  const page = await client.readNotificationPage(process.env.OURS_MESSENGER_IDENTITY,{since:0,signal:AbortSignal.timeout(5000)});
  const record = page.events.find(row=>row.event==='message_received' && row.wire_id===wireId);
  assert(record, 'Callback fixture must admit an actual authenticated daemon notification');
- assert.equal(`${record.sender_identity}@${record.sender_id}`,peerAddress);
+ assert.equal(`${record.sender_agent_id}@${record.sender_id}`,peerAddress);
  const ecdh = createECDH('prime256v1'); ecdh.generateKeys();
  const keys = {p256dh:ecdh.getPublicKey().toString('base64url'),auth:randomBytes(16).toString('base64url')};
  const delivered=[];

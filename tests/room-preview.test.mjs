@@ -15,6 +15,7 @@
 //   - author.identity is never shown.
 
 import assert from 'node:assert/strict';
+import { aid } from './fixtures/agents.mjs';
 import { counter } from './harness.mjs';
 import { projectPage } from '../src/conversation.ts';
 import { projectPushEvent } from '../src/push-delivery.ts';
@@ -136,7 +137,7 @@ for (const identity of [ROOM_FRIENDLY, ROOM_V051, ROOM_LEGACY]) {
 t.eq(contactDisplayName(ROOM_FRIENDLY), 'Release 2 room', 'the shared presentation helper uses the strict parser');
 
 const contacts = presentContacts({
-  contacts: [{ name: ROOM_FRIENDLY, remote: ROOM_FRIENDLY, principalCid: 'F'.repeat(64) }, { name: PERSON, remote: PERSON, principalCid: 'E'.repeat(64) }],
+  contacts: [{ name: ROOM_FRIENDLY, introducedAs: ROOM_FRIENDLY, agentId: aid(ROOM_FRIENDLY), principalCid: 'F'.repeat(64) }, { name: PERSON, introducedAs: PERSON, agentId: aid(PERSON), principalCid: 'E'.repeat(64) }],
   origins: {},
 });
 t.eq(contacts.contacts[0].name, ROOM_FRIENDLY, 'the API preserves the SDK contact name for room-shape recognition');
@@ -185,11 +186,11 @@ const roomText = roomBody({ kind: 'room_msg', text: 'the deploy is green' });
 const ROOM_CID = 'E'.repeat(64);
 const client = {
   getHistoryItem: async () => ({
-    ...msg(roomText, 1), direction: 'in', peer: { id: ROOM_CID, name: ROOM }, peer_identity: 'cowork:release-2',
+    ...msg(roomText, 1), direction: 'in', peer: { id: ROOM_CID, name: ROOM }, peer_agent_id: aid('cowork:release-2'),
   }),
 };
 const pushed = await projectPushEvent(client, {
-  id: 'CID-ME:W1:message', identityCid: 'CID-ME', wireId: 'W1', kind: 'message', contactId: `cowork:release-2@${ROOM_CID}`,
+  id: 'CID-ME:W1:message', identityCid: 'CID-ME', wireId: 'W1', kind: 'message', contactId: `${aid('cowork:release-2')}@${ROOM_CID}`,
   senderName: ROOM_FRIENDLY, createdAt: 1, expiresAt: 2, attempts: 0, nextAttemptAt: 1,
   targetBindingIds: [], deliveredBindingIds: [], status: 'pending', sentCount: 0,
 });

@@ -37,7 +37,7 @@ export interface WatcherHandle {
 export interface WatcherOptions {
   /** One authenticated long-poll page. Production supplies Runtime's reader. */
   readonly readPage: (
-    identity: string,
+    identityId: string,
     since: number | 'tip',
     signal: AbortSignal,
   ) => Promise<NotificationPage>;
@@ -131,7 +131,7 @@ function abortableWait(ms: number, signal: AbortSignal): Promise<void> {
 
 export function startWatcher(
   client: OursClient,
-  identity: string,
+  identityId: string,
   push: PushStore,
   log: WatcherLog,
   events: MessengerEventBus,
@@ -154,7 +154,7 @@ export function startWatcher(
           reconnecting = false;
         }
         const since = push.notificationCursor ?? 'tip';
-        const page = await options.readPage(identity, since, controller.signal);
+        const page = await options.readPage(identityId, since, controller.signal);
         if (controller.signal.aborted) break;
         const committed = applyNotificationPage(page, push, options.delivery, events, stats, log);
         if (!committed) {
@@ -196,7 +196,7 @@ export interface ResourceObserverHandle {
  * resourceEvents owns its opening and 45-second producer-coverage deadlines. */
 export function startResourceObserver(
   client: Pick<OursClient, 'resourceEvents'>,
-  identity: string,
+  identityId: string,
   callbacks: {
     committed(frame: import('@ours.network/sdk').IdentityResourceFrame): void;
     failed(error: Error): void;
@@ -223,7 +223,7 @@ export function startResourceObserver(
   };
   const loop = (async () => {
     try {
-      for await (const frame of client.resourceEvents(identity, { signal: controller.signal })) {
+      for await (const frame of client.resourceEvents(identityId, { signal: controller.signal })) {
         if (controller.signal.aborted) break;
         if (frame.kind === 'resync' || (generation !== undefined && generation !== frame.producerGeneration)) {
           throw new Error('resource source continuity lost');

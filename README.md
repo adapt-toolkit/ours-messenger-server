@@ -22,7 +22,11 @@ fails before attachment; API errors never activate legacy selection.
 
 One opaque process owner survives ordinary reconnect and daemon restart.
 Messenger binds exactly `OURS_MESSENGER_IDENTITY`, preserving its existing
-permanent identity; it never implicitly provisions or forces takeover.
+permanent identity; it never implicitly provisions or forces takeover. The name
+finds the agent on the first start. Its agent ID is then kept in
+`bound-identity.json` in the state directory, so a rename does not change the
+bound agent. The name decides again if you configure a different one or the
+saved agent no longer exists.
 When all three V1 inputs are absent, the existing SDK local configuration
 selection remains temporary compatibility. Its removal is post-V1 work.
 
@@ -125,14 +129,17 @@ harmless because only unread-to-read transitions produce receipt wire IDs.
 Passive `GET /api/conversations/:contact/page` callers that do not display a chat-list
 preview may pass `preview=none`. The response keeps `preview: ''` and all rows, counts,
 receipts and cursors; older pages avoid the extra newest-message lookup. Omit the option
-for the existing latest-message preview. Contact name/CID resolution is unchanged.
+for the existing latest-message preview. `:contact` is a contact name or an address.
 This opt-in applies to unbound REST pages; resource-bound reads keep their descriptor shape.
 
-Contacts include the identity’s actor type, remote name, display label and
-address (`name@<principal CID>`). Several identities can share one Principal.
-Use `GET /api/peers/:cid/:name/page`, `GET /api/peers/:cid/:name/files` and
-`POST /api/peers/:cid/:name/read` when you have an exact address. The response
-includes `peer: {kind: "address", cid, name}`. The read operation consumes
+Each contact has separate fields: contact name (`name`), the agent name from the
+invite (`introducedAs`), `principalName`, `principalCid`, `agentId`, `type`,
+`bio`, `address` (`<agentId>@<principalCid>`) and `display_name`. Names are labels:
+several contacts can have the same one, and a request that names them answers 409.
+Several agents can share one principal.
+Use `GET /api/peers/:cid/:agentId/page`, `GET /api/peers/:cid/:agentId/files` and
+`POST /api/peers/:cid/:agentId/read` when you have an exact address. The response
+includes `peer: {kind: "address", cid, agentId}`. The read operation consumes
 only that identity’s unread rows. Resource descriptors for these paths take
 `addressing: "address"` and the complete address in `entityId`.
 

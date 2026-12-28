@@ -213,7 +213,7 @@ try {
   await creator.close();
   creator = undefined;
   peer = await attach();
-  await peer.createPrincipal({ name: 'peer' });
+  await peer.createPrincipal({ handle: 'peer' });
   await peer.createIdentity({ ...defaults('MessengerLivePeer', 'agent'), principal: 'peer' });
   peerAddress = (await peer.currentIdentity()).address;
   await startMessenger();
@@ -341,7 +341,7 @@ try {
 
   await page.getByRole('button', { name: 'Close Settings' }).click();
   const beforeForeground = (await api('/api/state')).pushQueue;
-  await peer.sendMessage({ contact: identityAddress, text: foregroundText });
+  await peer.sendMessage({ address: identityAddress, text: foregroundText });
   const foreground = await historyMessage(foregroundText);
   await page.getByLabel('Conversation timeline').getByText(foregroundText, { exact: true }).waitFor({ timeout: 45_000 });
   await waitFor(async () => (await api('/api/state')).pushQueue.sent > beforeForeground.sent,
@@ -356,7 +356,7 @@ try {
   const heartbeatAgeMs = Date.now() - heartbeatWaitStarted;
   assert(heartbeatAgeMs > 30_000, 'foreground heartbeat must expire before the background send');
   const beforeBackground = (await api('/api/state')).pushQueue;
-  await peer.sendMessage({ contact: identityAddress, text: backgroundText });
+  await peer.sendMessage({ address: identityAddress, text: backgroundText });
   const background = await historyMessage(backgroundText);
   const expectedTag = `ours-${background.wire_id.slice(0, 256)}`;
   const notification = await waitFor(async () => {

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { projectHistoryPage } from '../src/conversation.ts';
@@ -20,13 +19,13 @@ try {
   await messenger.chooseIdentity({ name: 'Human', force: false });
   assert.equal((await messenger.currentIdentity()).address, human.info.address);
 
-  const sent = await peer.sendMessage({ contact: human.info.address, text: 'persisted outside the packet' });
+  const sent = await peer.sendMessage({ address: human.info.address, text: 'persisted outside the packet' });
   assert.equal(sent.sent, true);
 
   const page = await until('messenger history projection', async () => {
     const [history, summary] = await Promise.all([
-      messenger.listHistory({ peer_cid: peerIdentity.info.principalCid, peer_identity: peerIdentity.info.name, limit: 10 }),
-      messenger.getHistorySummary({ peer_cid: peerIdentity.info.principalCid, peer_identity: peerIdentity.info.name }),
+      messenger.listHistory({ peer_cid: peerIdentity.info.principalCid, peer_agent_id: peerIdentity.info.id, limit: 10 }),
+      messenger.getHistorySummary({ peer_cid: peerIdentity.info.principalCid, peer_agent_id: peerIdentity.info.id }),
     ]);
     const projected = projectHistoryPage('Peer', history, summary);
     return projected.messages.some((row) => row.text === 'persisted outside the packet') ? projected : undefined;
@@ -40,12 +39,12 @@ try {
   assert.equal(marked.messages.length, 1);
   assert.deepEqual(await messenger.listIncomingMessages(), []);
 
-  const durable = await messenger.listHistory({ peer_cid: peerIdentity.info.principalCid, peer_identity: peerIdentity.info.name });
+  const durable = await messenger.listHistory({ peer_cid: peerIdentity.info.principalCid, peer_agent_id: peerIdentity.info.id });
   assert.equal(durable.items.at(0)?.text, 'persisted outside the packet');
   assert.equal(durable.items.at(0)?.inbox_state, 'read');
-  const directory = createHash('sha256').update(human.info.name).digest('hex');
+  // The data folder is named after the agent ID, so a rename moves nothing.
   assert.equal(['history.sqlite3', 'history-postgresql.json'].some(name =>
-    existsSync(join(daemon.stateDir, 'identities', directory, name))), true,
+    existsSync(join(daemon.stateDir, 'identities', human.info.id, name))), true,
     'identity history retains either its SQLite database or PostgreSQL binding in the daemon state directory');
 
   await messenger.releaseLease();

@@ -81,7 +81,7 @@ const provision = new OursClient({ ...daemon.clientOptions, leaseToken: 'provisi
 const human = await provision.createIdentity({
   name: 'Me', type: 'application', bio: 'messenger identity', });
 const peer = new OursClient({ ...daemon.clientOptions, leaseToken: 'peer-lease' });
-await peer.createPrincipal({ name: 'peer' });
+await peer.createPrincipal({ handle: 'peer' });
 const peerIdentity = await peer.createIdentity({ principal: 'peer',
   name: 'Peer', type: 'agent', bio: 'the other end', });
 const invite = await provision.generateInvite({});
@@ -199,9 +199,9 @@ t.eq(health.json.identityCid, who.json.principalCid, 'and matches the startup-bo
 // ---- contacts and invites ----------------------------------------------------
 const contacts = await api('GET', '/api/contacts');
 t.ok(contacts.json.contacts.some((c) => c.name === 'Peer'), 'GET /api/contacts lists the peer');
-const peerPath = `/api/peers/${peerIdentity.info.principalCid}/${encodeURIComponent(peerIdentity.info.name)}`;
+const peerPath = `/api/peers/${peerIdentity.info.principalCid}/${peerIdentity.info.id}`;
 const peerView = await api('GET', peerPath);
-t.eq(peerView.json.peer, { kind: 'address', cid: peerIdentity.info.principalCid, name: peerIdentity.info.name },
+t.eq(peerView.json.peer, { kind: 'address', cid: peerIdentity.info.principalCid, agentId: peerIdentity.info.id },
     'GET /api/peers identifies the exact peer in its Principal');
 const invites = await api('GET', '/api/invites');
 t.ok(Array.isArray(invites.json), 'GET /api/invites returns a list — the old listPendingInvites');
@@ -321,7 +321,7 @@ t.eq(deliveredEvent.contact_id, peerIdentity.info.address,
 t.eq(deliveredEvent.kind, 'delivered', 'the open idle conversation receives the delivered transition');
 t.eq(deliveredEvent.wire_ids, [sent.json.wire_id], 'the receipt names only the outgoing message it updates');
 await until('the reply to reach the peer', async () => {
-  const v = await peer.listHistory({ peer_cid: human.info.principalCid, peer_identity: human.info.name, limit: 20 });
+  const v = await peer.listHistory({ peer_cid: human.info.principalCid, peer_agent_id: human.info.id, limit: 20 });
   return v.items.some((m) => m.direction === 'in' && m.text === 'reply from the server') ? v : undefined;
 });
 t.ok(true, 'and it arrives at the peer');
@@ -371,7 +371,7 @@ t.ok(photoVersions.every((file) => file.kind === 'photo' && file.sha256 && file.
 
 const voiceBytes = Buffer.from('OggS\u0000ours-voice-opus-fixture');
 const voiceSent = await peer.sendFile({
-  contact: who.json.address,
+  address: who.json.address,
   data_base64: voiceBytes.toString('base64'),
   filename: 'voice-message-2026-08-15T00-00-00.000Z.ogg',
   mime: 'audio/ogg;codecs=opus;x-ours-kind=voice-message',
@@ -394,7 +394,7 @@ t.ok(storedVoice.available && storedVoice.sha256?.length === 64, 'fetched voice 
 
 const hostileSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>fetch("/api/pwned")</script></svg>');
 const hostileSent = await peer.sendFile({
-  contact: who.json.address,
+  address: who.json.address,
   data_base64: hostileSvg.toString('base64'),
   filename: 'hostile.svg',
   mime: 'image/svg+xml',

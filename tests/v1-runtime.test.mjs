@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { aid } from './fixtures/agents.mjs';
 import test from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,12 +10,13 @@ import { start } from '../src/server.ts';
 
 const BUILD = { name: '@ours.network/messenger-server', version: 'fixture', sha: '1'.repeat(40), dirty: false };
 const CONFIG = { host: '127.0.0.1', port: 0, publicOrigin: 'http://localhost', identity: 'Messenger', force: false };
+const ID = aid('Messenger'), CID = 'A'.repeat(64);
 const ACK = { released: [], closed: [], attempted: 0, notified: 0, failed: 0 };
 function client(extra = {}) {
   return {
     version: async () => ({ version: 'fixture', compat: 3, stateDir: '/operator/daemon' }),
-    chooseIdentity: async () => ({ principalCid: 'CID-MESSENGER' }),
-    currentIdentity: async () => ({ name: 'Messenger', principalCid: 'CID-MESSENGER' }),
+    chooseIdentity: async () => ({ id: ID, name: 'Messenger', principalCid: CID, address: `${ID}@${CID}` }),
+    currentIdentity: async () => ({ id: ID, name: 'Messenger', principalCid: CID, address: `${ID}@${CID}` }),
     releaseLease: async () => ACK,
     close() {},
     ...extra,

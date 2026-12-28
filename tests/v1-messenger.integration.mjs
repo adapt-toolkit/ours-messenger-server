@@ -89,7 +89,7 @@ async function openEvents() {
 async function exchange(text, peerAddress) {
  const before = stream.frames.filter(frame => frame.event === 'message_received').length;
  const previousCursor = cursor(identityAddress);
- await peer.sendMessage({contact: identityAddress, text});
+ await peer.sendMessage({address: identityAddress, text});
  const message = await waitFor(async () => (await api('/api/conversations/' + encodeURIComponent(peerAddress) + '/page')).messages.find(row => row.text === text), 'actual messenger canonical history', 45000);
  await waitFor(() => {stream.check(); return stream.frames.filter(frame => frame.event === 'message_received').length > before;}, 'actual messenger SSE notification', 45000);
  await waitFor(() => cursor(identityAddress) > previousCursor, 'durable notification cursor advances', 45000);
@@ -100,7 +100,7 @@ async function assertPreserved(expectedOwner) {
  assert.equal(owner(), expectedOwner, 'Surviving messenger owner must remain stable');
  assert.equal((await api('/api/identity')).address, identityAddress);
  assert.equal((await sibling.currentIdentity()).address, siblingAddress);
- assert((await root.listIdentities()).some(row => row.name === 'MessengerObserver' && `${row.name}@${row.principalCid}` === observerAddress));
+ assert((await root.listIdentities()).some(row => row.name === 'MessengerObserver' && `${row.id}@${row.principalCid}` === observerAddress));
 }
 const watchdog = setTimeout(() => {messenger?.child.kill('SIGKILL'); daemon?.child.kill('SIGKILL'); broker?.child.kill('SIGKILL'); console.error('FAIL bounded messenger fixture watchdog'); process.exit(124);}, 600000);
 try {
@@ -110,7 +110,7 @@ try {
  creator = await attach(); await creator.createIdentity(defaults('MessengerV1')); identityAddress = (await creator.currentIdentity()).address;
  await creator.releaseLease(); await creator.close(); creator = undefined;
  sibling = await attach(); await sibling.createTemporaryIdentity(defaults('MessengerSibling')); siblingAddress = (await sibling.currentIdentity()).address;
- peer = await attach(); await peer.createPrincipal({name: 'peer'}); await peer.createIdentity({...defaults('MessengerPeer', 'agent'), principal: 'peer'}); const peerAddress = (await peer.currentIdentity()).address;
+ peer = await attach(); await peer.createPrincipal({handle: 'peer'}); await peer.createIdentity({...defaults('MessengerPeer', 'agent'), principal: 'peer'}); const peerAddress = (await peer.currentIdentity()).address;
  pass('real V1 daemon, pre-existing permanent messenger identity and independent fixture owners ready');
  await startMessenger();
  const ownerId = owner(); assert(ownerId);
@@ -130,7 +130,7 @@ try {
   let restarted = false;
   try {await startMessenger(); restarted = true;} catch {}
   const facts = {exactForegroundKilled: true, restarted, oldOwnerStillBound: owner() === ownerId,
-   oldOwnerRetired: bindings().retired.includes(ownerId), permanentCidPreserved: (await root.listIdentities()).some(row => row.name === 'MessengerV1' && `${row.name}@${row.principalCid}` === identityAddress),
+   oldOwnerRetired: bindings().retired.includes(ownerId), permanentCidPreserved: (await root.listIdentities()).some(row => row.name === 'MessengerV1' && `${row.id}@${row.principalCid}` === identityAddress),
    siblingPreserved: (await sibling.currentIdentity()).address === siblingAddress};
   console.log('MESSENGER_V1_PROCESS_CRASH ' + JSON.stringify(facts));
   assert(restarted && facts.oldOwnerStillBound && !facts.oldOwnerRetired,
@@ -198,7 +198,7 @@ try {
   await stopProcess(messenger); assert.equal((await messenger.exited).code, 0);
   assert(bindings().retired.includes(ownerId)); assert(!owner());
   assert.equal((await sibling.currentIdentity()).address, siblingAddress);
-  assert((await root.listIdentities()).some(row => row.name === 'MessengerV1' && `${row.name}@${row.principalCid}` === identityAddress));
+  assert((await root.listIdentities()).some(row => row.name === 'MessengerV1' && `${row.id}@${row.principalCid}` === identityAddress));
   pass('normal built CLI shutdown awaits exact owner retirement and preserves permanent identity/sibling');
   const push = await command(['--import','tsx',join(ROOT,'tests/fixtures/v1-push.mjs'),identityAddress,peerAddress,firstWire], messengerEnv, ROOT, 60000);
   process.stdout.write(push);

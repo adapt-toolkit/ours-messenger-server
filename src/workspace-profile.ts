@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { parseAddress } from './peer-address.js';
 export interface HumanProfile { fullName:string|null; name:string|null; surname:string|null }
 export interface HumanProfileInput { fullName?:unknown; name?:unknown; surname?:unknown }
 const profileObservers = new Map<string, Set<() => void>>();
@@ -23,8 +24,8 @@ export function workspaceProfile(value:HumanProfileInput):HumanProfile {
   return {fullName:optional(value.fullName),name:optional(value.name),surname:optional(value.surname)};
 }
 export function profileName(value:unknown):string {if(typeof value!=='string' || !value.trim() || value.length>100 || /[\x00-\x1f\x7f]/.test(value))throw Error('Name and Surname require printable text');return value.trim();}
-// Profiles are keyed by the bound identity's address `name@<principal CID>` (several identities share one CID).
-const validKey=(key:string)=>typeof key==='string' && /^.+@[A-Fa-f0-9]{64}$/s.test(key) && key.length<=256;
+// Profiles are keyed by the bound identity's address `<agentId>@<principalCid>` (several identities share one CID).
+const validKey=(key:string)=>parseAddress(key)!==null;
 function path(dir:string,key:string){if(!validKey(key))throw Error('Invalid identity');return join(dir,'human-'+createHash('sha256').update(key).digest('hex')+'.json');}
 // Profile files and their directory must be regular, unlinked and owned by this user. Permission bits
 // are not validated; new files are still created 0600 in a 0700 directory.

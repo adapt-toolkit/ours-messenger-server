@@ -18,7 +18,7 @@ export async function abortableProjection<T>(read: Promise<T>, signal: AbortSign
  * from the producer, never from the number of wakes received by Messenger. */
 export async function captureResourceProjection<T>(
   client: Pick<OursClient, 'resourcePosition'>,
-  identity: string,
+  identityId: string,
   project: () => Promise<T>,
   signal: AbortSignal,
   localRevision: () => number = () => 0,
@@ -26,11 +26,11 @@ export async function captureResourceProjection<T>(
   for (let attempt = 0; attempt < 3; attempt++) {
     signal.throwIfAborted();
     const local = localRevision();
-    const before = await abortableProjection(client.resourcePosition(identity, { signal }), signal);
+    const before = await abortableProjection(client.resourcePosition(identityId, { signal }), signal);
     signal.throwIfAborted();
     const payload = await abortableProjection(project(), signal);
     signal.throwIfAborted();
-    const after = await abortableProjection(client.resourcePosition(identity, { signal }), signal);
+    const after = await abortableProjection(client.resourcePosition(identityId, { signal }), signal);
     signal.throwIfAborted();
     if (before.producerGeneration === after.producerGeneration && before.position === after.position
         && local === localRevision()) return { source: after, payload };
@@ -88,7 +88,7 @@ export interface ResourceDescriptor {
   readonly viewId: string;
   readonly resource: 'contacts' | 'identity' | 'messages' | 'files' | 'commands' | 'activity' | 'statuses';
   readonly entityId?: string;
-  /** `address`: entityId is an exact peer address `name@<principal CID>`, never a display name. */
+  /** `address`: entityId is an exact peer address `<agentId>@<principalCid>`, never a display name. */
   readonly addressing?: 'address';
   readonly window?: { readonly limit: number; readonly retainedPages: number; readonly oldestSequence?: number };
 }
@@ -162,7 +162,7 @@ export async function projectMessageWindow(
   signal: AbortSignal,
   options: { readonly preview?: false } = {},
 ): Promise<MessageResourceSnapshot> {
-  const contact = formatAddress(peer), selector = { peer_cid: peer.cid, peer_identity: peer.name };
+  const contact = formatAddress(peer), selector = { peer_cid: peer.cid, peer_agent_id: peer.agentId };
   let before: number | undefined;
   const rows: HistoryMessage[] = [];
   let next: number | null = null;

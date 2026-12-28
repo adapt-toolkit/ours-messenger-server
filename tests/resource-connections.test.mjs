@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { aid } from './fixtures/agents.mjs';
 import { EventEmitter } from 'node:events';
 import * as connections from '../src/resource-connections.ts';
 assert.equal(typeof connections.ResourceOutput, 'function', 'resource stream obeys bounded progressive output');
@@ -46,7 +47,7 @@ const readers = [];
 let finish;
 const sourceClient = {
  async *resourceEvents(identity, { signal }) {
-  assert.equal(identity, 'bound');
+  assert.equal(identity, aid('bound'));
   try {
    yield { protocolVersion: 1, producerGeneration: 's', position: 0, kind: 'ready' };
    const next = await new Promise(resolve => { finish = resolve; signal.addEventListener('abort', () => resolve(null), { once: true }); });
@@ -55,7 +56,7 @@ const sourceClient = {
  },
 };
 const wakes = [], failures = [];
-const observation = watch.startResourceObserver(sourceClient, 'bound', { committed: frame => wakes.push(frame), failed: error => failures.push(error) });
+const observation = watch.startResourceObserver(sourceClient, aid('bound'), { committed: frame => wakes.push(frame), failed: error => failures.push(error) });
 await observation.ready;
 assert.equal(observation.healthy, true);
 finish(Error('upstream lost behind live browser bytes'));
@@ -87,7 +88,7 @@ const rpc = {
 };
 const stream = new Response(); stream.blocked = false;
 let projectionReads = 0;
-const registry = new connections.ResourceConnections({ client: rpc, identity: 'bound', identityCid: 'a'.repeat(64), identityKey: `bound@${'A'.repeat(64)}`, stateDir: profileDir,
+const registry = new connections.ResourceConnections({ client: rpc, identityId: aid('bound'), identityCid: 'a'.repeat(64), identityKey: `${aid('bound')}@${'A'.repeat(64)}`, stateDir: profileDir,
  project: async descriptor => { projectionReads++; return { contacts: [{ name: `Committed${sourcePosition}` }], pending: [], roots: [] }; },
 });
 const session = registry.open(stream);
@@ -114,7 +115,7 @@ rmSync(profileDir, { recursive: true, force: true });
 console.log('resource-connections: registration, bound capture, full updates and stale epoch disposal passed');
 
 // A delayed POST/DELETE cannot reuse an epoch after its view was removed.
-const registry2 = new connections.ResourceConnections({ client: rpc, identity: 'bound', identityCid: 'a'.repeat(64), identityKey: `bound@${'A'.repeat(64)}`, stateDir: profileDir,
+const registry2 = new connections.ResourceConnections({ client: rpc, identityId: aid('bound'), identityCid: 'a'.repeat(64), identityKey: `${aid('bound')}@${'A'.repeat(64)}`, stateDir: profileDir,
  project: async () => ({ contacts: [], pending: [], roots: [] }),
 });
 const response2 = new Response(); response2.blocked = false;
@@ -128,7 +129,7 @@ const realNow = Date.now;
 let now = 1000;
 Date.now = () => now;
 const elapsedFailures=[];
-const elapsedSource=watch.startResourceObserver(sourceClient,'bound',{committed:()=>{},failed:error=>elapsedFailures.push(error)});
+const elapsedSource=watch.startResourceObserver(sourceClient,aid('bound'),{committed:()=>{},failed:error=>elapsedFailures.push(error)});
 await elapsedSource.ready;
 now=45000;
 assert.equal(elapsedSource.healthy,true,'established relay source survives forty-four seconds');
@@ -140,7 +141,7 @@ await elapsedSource.stop();
 
 let concurrent=0,maxConcurrent=0,releaseProjection;
 const projectionGate=new Promise(resolve=>{releaseProjection=resolve;});
-const serial=new connections.ResourceConnections({client:rpc,identity:'bound',identityCid:'a'.repeat(64),identityKey:`bound@${'A'.repeat(64)}`,stateDir:profileDir,
+const serial=new connections.ResourceConnections({client:rpc,identityId: aid('bound'),identityCid:'a'.repeat(64),identityKey:`${aid('bound')}@${'A'.repeat(64)}`,stateDir:profileDir,
  project:async()=>{concurrent++;maxConcurrent=Math.max(maxConcurrent,concurrent);await projectionGate;concurrent--;return {contacts:[],pending:[],roots:[]};},
 });
 const serialResponse=new Response();serialResponse.blocked=false;
@@ -154,7 +155,7 @@ await Promise.all([serial.bound(serialSession.connectionId,'a',1,a.baselineId),s
 serialSession.close();
 
 const unsupportedResponse=new Response();unsupportedResponse.blocked=false;
-const unsupported=new connections.ResourceConnections({client:{async *resourceEvents(){const error=Error('not supported');error.status=404;throw error;}},identity:'bound',identityCid:'a'.repeat(64),identityKey:`bound@${'A'.repeat(64)}`,stateDir:profileDir,project:async()=>({})});
+const unsupported=new connections.ResourceConnections({client:{async *resourceEvents(){const error=Error('not supported');error.status=404;throw error;}},identityId: aid('bound'),identityCid:'a'.repeat(64),identityKey:`${aid('bound')}@${'A'.repeat(64)}`,stateDir:profileDir,project:async()=>({})});
 unsupported.open(unsupportedResponse);
 await new Promise(resolve=>setImmediate(resolve));
 assert.ok(unsupportedResponse.chunks.some(chunk=>chunk.includes('resource-service-health')&&chunk.includes('unsupported')),'capability loss before view registration is explicit');
@@ -162,7 +163,7 @@ assert.equal(unsupportedResponse.writableEnded,true);
 
 let captureEnteredResolve;
 const captureEntered=new Promise(resolve=>{captureEnteredResolve=resolve;});
-const failingRegistry=new connections.ResourceConnections({client:{...sourceClient,async resourcePosition(){return {protocolVersion:1,producerGeneration:'s',position:0};}},identity:'bound',identityCid:'a'.repeat(64),identityKey:`bound@${'A'.repeat(64)}`,stateDir:profileDir,
+const failingRegistry=new connections.ResourceConnections({client:{...sourceClient,async resourcePosition(){return {protocolVersion:1,producerGeneration:'s',position:0};}},identityId: aid('bound'),identityCid:'a'.repeat(64),identityKey:`${aid('bound')}@${'A'.repeat(64)}`,stateDir:profileDir,
  project:async()=>{captureEnteredResolve();return new Promise(()=>{});},
 });
 const failedResponse=new Response();
@@ -179,7 +180,7 @@ const openingGate=new Promise(resolve=>{releaseOpening=resolve;});
 const openingRegistry=new connections.ResourceConnections({client:{
  async *resourceEvents(_identity,{signal}){await openingGate;yield {protocolVersion:1,kind:'ready',producerGeneration:'s',position:0};await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));},
  async resourcePosition(){return {protocolVersion:1,producerGeneration:'s',position:0};},
-},identity:'bound',identityCid:'a'.repeat(64),identityKey:`bound@${'A'.repeat(64)}`,stateDir:profileDir,project:async()=>({})});
+},identityId: aid('bound'),identityCid:'a'.repeat(64),identityKey:`${aid('bound')}@${'A'.repeat(64)}`,stateDir:profileDir,project:async()=>({})});
 const openingResponse=new Response();openingResponse.blocked=false;
 const openingSession=openingRegistry.open(openingResponse),abandonedControl=new AbortController();
 const pendingControl=openingRegistry.register(openingSession.connectionId,'late',1,{viewId:'late',resource:'identity'},abandonedControl.signal);
@@ -199,7 +200,7 @@ class BusyViewResponse extends Response {
  }
 }
 const fairResponse=new BusyViewResponse(),projectionOrder=[];
-const fairRegistry=new connections.ResourceConnections({client:rpc,identity:'bound',identityCid:'a'.repeat(64),identityKey:`bound@${'A'.repeat(64)}`,stateDir:profileDir,
+const fairRegistry=new connections.ResourceConnections({client:rpc,identityId: aid('bound'),identityCid:'a'.repeat(64),identityKey:`${aid('bound')}@${'A'.repeat(64)}`,stateDir:profileDir,
  project:async descriptor=>{projectionOrder.push(descriptor.viewId);return {contacts:[{name:`Committed${sourcePosition}`}],pending:[],roots:[]};},
 });
 const fairSession=fairRegistry.open(fairResponse);
@@ -232,7 +233,7 @@ const retirementRegistry=new connections.ResourceConnections({client:{
   if(!signal.aborted)await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
  },
  async resourcePosition(){return {protocolVersion:1,producerGeneration:'retirement',position:0};},
-},identity:'bound',identityCid:'a'.repeat(64),identityKey:`bound@${'A'.repeat(64)}`,stateDir:profileDir,project:async descriptor=>({view:descriptor.viewId})});
+},identityId: aid('bound'),identityCid:'a'.repeat(64),identityKey:`${aid('bound')}@${'A'.repeat(64)}`,stateDir:profileDir,project:async descriptor=>({view:descriptor.viewId})});
 const keeperResponse=new Response();keeperResponse.blocked=false;
 const deferredResponse=new Response();deferredResponse.blocked=false;
 const keeperSession=retirementRegistry.open(keeperResponse),deferredSession=retirementRegistry.open(deferredResponse);
@@ -269,7 +270,7 @@ try{
  const savedNow=Date.now;let clock=1000;Date.now=()=>clock;
  sourcePosition=0;let hold=false,release,entered;const gate=new Promise(resolve=>release=resolve),entry=new Promise(resolve=>entered=resolve);
  const heldStream=new Response();heldStream.blocked=false;let reads=0;
- const heldRegistry=new connections.ResourceConnections({client:rpc,identity:'bound',identityCid:'a'.repeat(64),identityKey:`bound@${'A'.repeat(64)}`,stateDir:profileDir,
+ const heldRegistry=new connections.ResourceConnections({client:rpc,identityId: aid('bound'),identityCid:'a'.repeat(64),identityKey:`${aid('bound')}@${'A'.repeat(64)}`,stateDir:profileDir,
   project:async()=>{reads++;if(hold){entered();await gate;}return {position:sourcePosition};}});
  const heldSession=heldRegistry.open(heldStream);
  const frames=()=>heldStream.chunks.filter(chunk=>chunk.startsWith('event: resource')).map(chunk=>({event:chunk.split('\n')[0].slice(7),data:JSON.parse(chunk.split('data: ')[1])}));
@@ -313,7 +314,7 @@ console.log('resource-connections: sparse shared health, held projection and qua
   async resourcePosition(){positionReads++;return {protocolVersion:1,producerGeneration:'frequent',position};},
  };
  const response=new Response();response.blocked=false;
- const owner=new connections.ResourceConnections({client,identity:'bound',identityCid:'a'.repeat(64),identityKey:`bound@${'A'.repeat(64)}`,stateDir:profileDir,
+ const owner=new connections.ResourceConnections({client,identityId: aid('bound'),identityCid:'a'.repeat(64),identityKey:`${aid('bound')}@${'A'.repeat(64)}`,stateDir:profileDir,
   project:async descriptor=>{projections++;return descriptor.viewId==='changing'?{position}:{contacts:[],pending:[],roots:[]};}});
  const session=owner.open(response),qualified=new Map(),batches=[];
  const settle=()=>new Promise(resolve=>setImmediate(resolve));
