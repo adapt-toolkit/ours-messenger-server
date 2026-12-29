@@ -170,7 +170,8 @@ export class ResourceConnections {
   readonly producerGeneration = randomUUID();
   constructor(readonly deps: {
     client: OursClient;
-    identity: string;
+    /** The bound identity's agent ID: its daemon change stream. */
+    identityId: string;
     identityCid: string;
     identityKey: string;
     stateDir: string;
@@ -190,7 +191,7 @@ export class ResourceConnections {
 
   async #readActivity(signal: AbortSignal, bound?: { connection: Connection; view: ResourceView; source?: IdentityResourcePosition }): Promise<unknown> {
     signal.throwIfAborted();
-    const source = await abortableProjection(this.deps.client.resourcePosition(this.deps.identity, { signal }), signal);
+    const source = await abortableProjection(this.deps.client.resourcePosition(this.deps.identityId, { signal }), signal);
     signal.throwIfAborted();
     if (bound?.source && !sameSource(bound.source, source)) throw new Error('activity baseline changed');
     let read = this.#activityRead;
@@ -218,7 +219,7 @@ export class ResourceConnections {
     owned.users.add(user);
     try {
       const payload = await abortableProjection(owned.promise, signal);
-      const after = await abortableProjection(this.deps.client.resourcePosition(this.deps.identity, { signal }), signal);
+      const after = await abortableProjection(this.deps.client.resourcePosition(this.deps.identityId, { signal }), signal);
       signal.throwIfAborted();
       if (!sameSource(source, after)) throw new Error('activity source changed');
       if (bound) {
@@ -253,7 +254,7 @@ export class ResourceConnections {
       resolveClosed();
     };
     const output = new ResourceOutput(response, controller.signal, close);
-    const observer = startResourceObserver(this.deps.client, this.deps.identity, {
+    const observer = startResourceObserver(this.deps.client, this.deps.identityId, {
       committed: frame => {
         if (!connection || controller.signal.aborted) return;
         connection.source = frame;
@@ -440,7 +441,7 @@ export class ResourceConnections {
       // appends any newly dirty work behind other views already waiting.
       if (view.dirty && this.#current(connection, view)) {
         view.dirty = false;
-        const captured = await captureResourceProjection(this.deps.client, this.deps.identity, async () => {
+        const captured = await captureResourceProjection(this.deps.client, this.deps.identityId, async () => {
           const payload = view.descriptor.resource === 'activity'
             ? await this.activity(view.controller.signal, { connection, view })
             : await this.deps.project(view.descriptor, view.controller.signal);

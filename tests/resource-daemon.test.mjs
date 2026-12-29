@@ -27,13 +27,13 @@ const abort = new AbortController();
 let initialGETs=0, dataEventFollowupGETs=0, healthyPeriodicGETs=0, commandRequests=0;
 try {
  const identity = await human.createIdentity({name:'Human',type:'application',bio:'initial'});
- await peer.createPrincipal({name:'remote'});
+ await peer.createPrincipal({handle:'remote'});
  await peer.createIdentity({name:'Peer',type:'agent',principal:'remote',bio:''});
  const invite=await human.generateInvite({name:'Peer'});
  await peer.addContact({invite:invite.blob});
  // Initial contact setup uses SDK source events; no browser content polling.
  const sourceAbort=new AbortController();
- const source=human.resourceEvents('Human',{signal:sourceAbort.signal});
+ const source=human.resourceEvents(identity.info.id,{signal:sourceAbort.signal});
  await source.next();
  let contact;
  for(let tries=0;tries<50;tries++) {
@@ -76,8 +76,8 @@ try {
  const views=[
   [{viewId:'identity',resource:'identity'},'/api/identity'],
   [{viewId:'contacts',resource:'contacts'},'/api/contacts'],
-  [{viewId:'messages',resource:'messages',entityId:contact.address,addressing:'address',window:{limit:50,retainedPages:1}},`/api/peers/${contact.principalCid}/${encodeURIComponent(contact.remote)}/page?limit=50`],
-  [{viewId:'files',resource:'files',entityId:contact.address,addressing:'address'},`/api/peers/${contact.principalCid}/${encodeURIComponent(contact.remote)}/files`],
+  [{viewId:'messages',resource:'messages',entityId:contact.address,addressing:'address',window:{limit:50,retainedPages:1}},`/api/peers/${contact.principalCid}/${contact.agentId}/page?limit=50`],
+  [{viewId:'files',resource:'files',entityId:contact.address,addressing:'address'},`/api/peers/${contact.principalCid}/${contact.agentId}/files`],
   [{viewId:'commands',resource:'commands',entityId:contact.address},`/api/contacts/${encodeURIComponent(contact.address)}/commands`],
  ];
  for(const [descriptor,path] of views) {
@@ -100,16 +100,16 @@ try {
  assert.equal((await human.listIncomingMessages()).length,1,'neutral view never consumes unread history');
  await second.getMessages({wire_ids:[wireId]});commandRequests++;
  await untilFrame('selective read update',frame=>frame.data.viewId==='messages'&&frame.data.payload?.upserts?.some(row=>row.id===wireId&&row.item.read===true));
- await second.sendMessage({contact:contact.address,text:'outgoing second writer'});commandRequests++;
+ await second.sendMessage({address: contact.address,text:'outgoing second writer'});commandRequests++;
  await untilFrame('outgoing message',frame=>frame.data.viewId==='messages'&&frame.data.payload?.upserts?.some(row=>row.item.text==='outgoing second writer'));
  await peer.sendFile({contact:'Human',data_base64:Buffer.from('file bytes').toString('base64'),filename:'fixture.txt',mime:'text/plain'});commandRequests++;
  const file=await untilFrame('incoming file metadata',frame=>frame.data.viewId==='files'&&frame.data.payload?.files?.some(row=>row.filename==='fixture.txt'));
  assert.equal(file.data.payload.files[0].size,10);assert.equal(file.data.payload.files[0].blob_path,undefined);
  await peer.registerCommands([{name:'probe',description:'Resource fixture',input_schema:{type:'object'},handler:()=>null}]);commandRequests++;
  await untilFrame('remote catalog',frame=>frame.data.viewId==='commands'&&JSON.stringify(frame.data.payload).includes('probe'));
- await second.renameContact({contact:contact.address,name:'Renamed Peer'});commandRequests++;
+ await second.renameContact({address: contact.address,name:'Renamed Peer'});commandRequests++;
  await untilFrame('renamed contact',frame=>frame.data.viewId==='contacts'&&frame.data.payload?.contacts?.some(row=>row.name==='Renamed Peer'));
- await second.removeContact({contact:contact.address});commandRequests++;
+ await second.removeContact({address: contact.address});commandRequests++;
  await untilFrame('removed contact',frame=>frame.data.viewId==='contacts'&&Array.isArray(frame.data.payload?.contacts)&&!frame.data.payload.contacts.some(row=>row.address===contact.address));
  // The contact snapshot can arrive while another view still has a queued
  // projection for the same mutation. Measure idle only after every view has

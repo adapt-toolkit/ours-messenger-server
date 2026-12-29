@@ -2,7 +2,7 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, re
 import { dirname } from 'node:path';
 import { formatAddress, parseAddress } from './peer-address.js';
 
-/** A conversation with one remote identity: `contactId` is its address `name@<principal CID>`. */
+/** A conversation with one remote agent: `contactId` is its address `<agentId>@<principalCid>`. */
 export type ContactTarget = { kind: 'contact'; contactId: string };
 /** An agent status (the Notifications service's `status` target): its event is `status:<statusId>:<revision>`. */
 export type StatusTarget = { kind: 'status'; author: string; statusId: string };
@@ -16,9 +16,9 @@ interface Entry { id: string; value: unknown; payload?: NotificationInput; opera
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const closed = (value: Record<string, unknown>, keys: string[]) => Object.keys(value).every(key => keys.includes(key));
 const text = (value: unknown, max: number): value is string => typeof value === 'string' && !!value.trim() && value.length <= max;
-/** A contact is an address `name@<principal CID>`; a bare CID would name several identities. */
+/** A contact is an address `<agentId>@<principalCid>`; a bare CID would name several agents. */
 export const contactId = (value: unknown): value is string => parseAddress(value) !== null;
-/** The canonical address (upper-case CID, exact name). */
+/** The canonical address (upper-case CID). */
 export const contactIdentity = (id: string): string => { const address = parseAddress(id); return address ? formatAddress(address) : id; };
 export function contactTarget(value: unknown): value is ContactTarget {
   return object(value) && closed(value, ['kind', 'contactId']) && value.kind === 'contact' && contactId(value.contactId);

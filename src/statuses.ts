@@ -16,6 +16,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { shortAgentId } from '@ours.network/sdk/agents';
 import { formatAddress, parseAddress, peer } from './peer-address.js';
 
 export const STATUS_TITLE_MAX = 120;
@@ -41,7 +42,7 @@ export class StatusError extends Error {
   constructor(readonly code: StatusErrorCode, message: string) { super(message); }
 }
 
-/** The author is the authenticated sender's address `name@<principal CID>`; the display name is informational. */
+/** The author is the authenticated sender's address `<agentId>@<principalCid>`; the display name is informational. */
 export interface StatusAuthor { address: string; display_name?: string }
 export interface StatusAttachment { id: string; name: string; media_type: string; size: number; sha256: string }
 export interface StatusOption { id: string; label: string; description?: string; recommended?: boolean }
@@ -131,18 +132,18 @@ export function canonicalCid(value: string): string {
   if (!CID.test(cid)) throw new StatusError('forbidden', 'a status author needs an authenticated principal CID');
   return cid;
 }
-/** An authenticated sender: its principal CID and identity name. */
-export interface StatusSender { cid: string; identity?: string; name?: string }
-/** The canonical author address from an authenticated sender (principal CID plus identity name). */
-export function authorAddress(sender: Pick<StatusSender, 'cid' | 'identity'>): string {
-  const address = peer(sender.cid, sender.identity);
-  if (!address) throw new StatusError('forbidden', 'a status author needs an authenticated address (principal CID and identity name)');
+/** An authenticated sender: its principal CID and agent ID; the name is a label. */
+export interface StatusSender { cid: string; agentId?: string; name?: string }
+/** The canonical author address from an authenticated sender (principal CID plus agent ID). */
+export function authorAddress(sender: Pick<StatusSender, 'cid' | 'agentId'>): string {
+  const address = peer(sender.cid, sender.agentId);
+  if (!address) throw new StatusError('forbidden', 'a status author needs an authenticated address (principal CID and agent ID)');
   return formatAddress(address);
 }
 /** The canonical form of an author address given by a reader (feed scope). */
 export function canonicalAuthor(value: string): string {
   const address = parseAddress(value);
-  if (!address) throw new StatusError('invalid_request', 'agent must be an address name@<principal CID>');
+  if (!address) throw new StatusError('invalid_request', 'agent must be an address <agentId>@<principalCid>');
   return formatAddress(address);
 }
 
@@ -225,7 +226,7 @@ export function validatePublish(raw: unknown): PublishInput {
 
 /** Push text: the kind's template with the agent's name and the title; the body's first line as a preview. */
 export function statusPush(status: Pick<StatusRecord, 'kind' | 'author' | 'title' | 'body'>): { title: string; body: string } {
-  const agent = status.author.display_name?.trim() || status.author.address.slice(0, status.author.address.lastIndexOf('@'));
+  const agent = status.author.display_name?.trim() || `Agent ${shortAgentId(status.author.address)}`;
   const template = STATUS_KINDS[status.kind]?.push ?? '<Agent>: <title>';
   const title = clip(template.replace('<Agent>', agent).replace('<title>', status.title), PUSH_TITLE_MAX);
   const first = status.body.split('\n').map(text => text.replace(/^\s*(?:#{1,6}\s|>\s?|[-*+]\s|\d+\.\s)*/, '').trim()).find(Boolean);
@@ -297,7 +298,7 @@ export class MessengerStatusStore {
     const action = status.kind === 'question';
     const label = action ? 'Open Ours App to answer' : 'Open Ours App';
     const link = '\n\n' + label + '\n' + channel.workspace + '/feed/agents/' + encodeURIComponent(status.author.address) + '/' + status.status_id;
-    const heading = (status.author.display_name || status.author.address) + ' · ' + status.kind + '\n' + status.title;
+    const heading = (status.author.display_name || `Agent ${shortAgentId(status.author.address)}`) + ' · ' + status.kind + '\n' + status.title;
     const choices = status.interaction?.options?.map(option => '• ' + option.label + (option.recommended ? ' (recommended)' : '')) ?? [];
     const content = [heading, status.body, ...choices].filter(Boolean).join('\n');
     const max = 4000 - link.length;

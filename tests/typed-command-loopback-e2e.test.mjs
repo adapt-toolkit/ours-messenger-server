@@ -16,7 +16,7 @@ try {
   const me = await provision.createIdentity({
     name: 'Me', type: 'application', bio: 'messenger', });
   const peer = new OursClient({ ...daemon.clientOptions, leaseToken: 'typed-peer' });
-  await peer.createPrincipal({ name: 'peer' });
+  await peer.createPrincipal({ handle: 'peer' });
   const peerIdentity = await peer.createIdentity({ principal: 'peer',
     name: 'Peer', type: 'agent', bio: 'recipient', });
   let executions = 0;
@@ -26,7 +26,7 @@ try {
       input_schema: { type: 'object', required: ['value'], properties: { value: { type: 'integer' } } },
       handler: async (args, context) => {
         executions++;
-        assert.equal(`${context.sender_identity}@${context.sender_cid}`, me.info.address, 'handler authorization context is the authenticated Messenger CID');
+        assert.equal(`${context.sender_agent_id}@${context.sender_cid}`, me.info.address, 'handler authorization context is the authenticated Messenger CID');
         return { value: args.value * 2 };
       },
     },
@@ -89,7 +89,7 @@ try {
   assert.deepEqual(completed.result.typed, { kind: 'command_result', outcome: { ok: true, result: { value: 42 } } });
   assert.equal(completed.result.reply_to.wire_id, completed.command.wire_id, 'result reply targets the exact outgoing typed command');
   assert.equal(completed.result.peer_cid, peerIdentity.info.principalCid);
-  assert.equal(completed.result.peer_identity, peerIdentity.info.name, 'result carries the authenticated peer identity name');
+  assert.equal(completed.result.peer_agent_id, peerIdentity.info.id, 'result carries the authenticated peer agent ID');
 
   const duplicate = await api('POST', '/api/commands/send', request);
   assert.equal(duplicate.json.deduplicated, true);

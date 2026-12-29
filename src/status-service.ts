@@ -118,9 +118,9 @@ export class StatusService {
     const commands: RegisteredCommand[] = [
       ...foreign.map(command => ({ ...command, handler: refuse })),
       { ...STATUS_COMMAND_DEFINITIONS[0]!, handler: async (args, ctx) =>
-        outcomeJson(await this.ingestPublish({ cid: ctx.sender_cid, identity: ctx.sender_identity, name: ctx.sender_name }, args, ctx.request_wire_id)) },
+        outcomeJson(await this.ingestPublish({ cid: ctx.sender_cid, agentId: ctx.sender_agent_id, name: ctx.sender_name }, args, ctx.request_wire_id)) },
       { ...STATUS_COMMAND_DEFINITIONS[1]!, handler: async (args, ctx) =>
-        outcomeJson(this.store.ingestClose({ cid: ctx.sender_cid, identity: ctx.sender_identity, name: ctx.sender_name }, args, ctx.request_wire_id)) },
+        outcomeJson(this.store.ingestClose({ cid: ctx.sender_cid, agentId: ctx.sender_agent_id, name: ctx.sender_name }, args, ctx.request_wire_id)) },
     ];
     await this.client.registerCommands(commands);
   }
@@ -154,7 +154,7 @@ export class StatusService {
       if (!file)
         throw new StatusError('attachment_not_received', `attachments[${index}] is not a file received from you; send the file first, then publish`);
       // Another contact's file, or one the Owner sent, is never presented as the author's.
-      if (file.direction !== 'in' || canonicalCid(file.from.id) !== canonicalCid(author.cid) || file.peer_identity !== author.identity)
+      if (file.direction !== 'in' || canonicalCid(file.from.id) !== canonicalCid(author.cid) || file.peer_agent_id !== author.agentId)
         throw new StatusError('attachment_invalid', `attachments[${index}] was not sent by you`);
       const canonical = { id: file.wire_id, name: file.filename, media_type: file.mime, size: file.size, sha256: file.sha256 };
       for (const key of ['name', 'media_type', 'size', 'sha256'] as const)
@@ -181,7 +181,7 @@ export class StatusService {
       const message = await this.client.getHistoryItem({ wire_id: row.wire_id });
       if (!message || message.direction !== 'in' || !isStatusCommandMessage(message)) continue;
       const { command, arguments: args } = JSON.parse(message.body) as { command: string; arguments: unknown };
-      const author = { cid: message.from.id, identity: message.peer_identity, name: message.from.name };
+      const author = { cid: message.from.id, agentId: message.peer_agent_id, name: message.from.name };
       if (command === PUBLISH_COMMAND) await this.ingestPublish(author, args, message.wire_id);
       else this.store.ingestClose(author, args, message.wire_id);
       ours.push(message.wire_id);
@@ -257,7 +257,7 @@ export class StatusService {
     const at = () => new Date().toISOString();
     const answer = status.answer!;
     try {
-      const sent = await this.client.sendCommand({ contact: status.author.address, command: ANSWER_COMMAND, arguments: {
+      const sent = await this.client.sendCommand({ address: status.author.address, command: ANSWER_COMMAND, arguments: {
         status_id: status.status_id, submission_id: answer.submission_id, question: status.title,
         ...(answer.selection ? { selection: answer.selection } : {}), ...(answer.text === undefined ? {} : { text: answer.text }),
       } });
@@ -273,7 +273,7 @@ export class StatusService {
     }
     // The agent does not advertise ours.status.answer: a readable reply to its publish message.
     try {
-      const sent = await this.client.sendMessage({ contact: status.author.address, text: answerText(status),
+      const sent = await this.client.sendMessage({ address: status.author.address, text: answerText(status),
         reply_to_wire_id: status.request_wire_id });
       const wireId = wireIdOf(sent);
       return this.store.settleDelivery(statusId, commandId, wireId

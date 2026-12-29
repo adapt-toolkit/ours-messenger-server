@@ -9,7 +9,7 @@ export const MAX_JSON_DEPTH = 12;
 export const MAX_JSON_NODES = 2_048;
 
 export interface CommandCatalogView {
-  readonly recipient_cid: string; // the recipient ADDRESS name@<principal CID> (field name kept for clients)
+  readonly recipient_cid: string; // the recipient ADDRESS <agentId>@<principalCid> (field name kept for clients)
   readonly fingerprint: string;
   readonly commands: readonly CommandDefinition[];
 }

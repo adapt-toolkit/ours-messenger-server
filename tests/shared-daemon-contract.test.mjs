@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { aid } from './fixtures/agents.mjs';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,7 +10,7 @@ import { MessengerEventBus } from '../src/events.ts';
 import { ConfigurationError } from '../src/security.ts';
 
 const SELF = 'A'.repeat(64), PEER = 'B'.repeat(64), OTHER = 'C'.repeat(64);
-const SELF_ADDRESS = `Messenger@${SELF}`, PEER_ADDRESS = `Peer@${PEER}`, OTHER_ADDRESS = `Other@${OTHER}`;
+const SELF_ADDRESS = `${aid('Messenger')}@${SELF}`, PEER_ADDRESS = `${aid('Peer')}@${PEER}`, OTHER_ADDRESS = `${aid('Other')}@${OTHER}`, PEER_PATH = encodeURIComponent(PEER_ADDRESS);
 const BUILD = {
   name: '@ours.network/messenger-server', version: '0.1.0',
   sha: '1111111111111111111111111111111111111111', dirty: false,
@@ -29,7 +30,7 @@ const client = {
   close() {},
   chooseIdentity: async (input) => {
     chosen.push(input);
-    return { name: input.name, principalCid: SELF };
+    return { id: aid('Messenger'), name: 'Messenger', principalCid: SELF, address: SELF_ADDRESS };
   },
 };
 const runtime = await startRuntime(CONFIG, BUILD, async ({ leaseToken }) => {
@@ -41,8 +42,22 @@ assert.equal(attached, 1, 'messenger attaches exactly once to the selected share
 assert.equal(runtime.described.ownership, 'shared-daemon');
 assert.equal(runtime.stateDir, '/shared/ours');
 assert.equal(Object.hasOwn(runtime.described, 'brokerUrl'), false, 'daemon credentials are not messenger state');
-assert.deepEqual(await bindIdentity(runtime, CONFIG), { name: 'Messenger', cid: SELF, address: SELF_ADDRESS });
+assert.deepEqual(await bindIdentity(runtime, CONFIG), { id: aid('Messenger'), name: 'Messenger', cid: SELF, address: SELF_ADDRESS });
 assert.deepEqual(chosen, [{ name: 'Messenger', force: false }], 'messenger leases only its configured existing identity');
+assert.equal((await bindIdentity(runtime, CONFIG)).id, aid('Messenger'));
+assert.deepEqual(chosen.at(-1), { id: aid('Messenger'), force: false }, 'a later start binds the saved agent, whatever its name is now');
+// When the saved agent no longer exists, the configured name decides again and is saved.
+{
+  const asked = [];
+  const replaced = { client: { chooseIdentity: async ({ id, name }) => {
+    asked.push(id ?? name);
+    if (id === aid('Messenger')) throw Object.assign(new Error('missing'), { code: 'NO_SUCH_IDENTITY' });
+    return { id: aid('new'), name: 'Messenger', principalCid: SELF, address: `${aid('new')}@${SELF}` };
+  } } };
+  assert.equal((await bindIdentity(replaced, CONFIG)).id, aid('new'));
+  assert.equal((await bindIdentity(replaced, CONFIG)).id, aid('new'));
+  assert.deepEqual(asked, [aid('Messenger'), 'Messenger', aid('new')]);
+}
 
 // The public daemon notification route classifies `kinds=inbound` narrowly as
 // message/file arrivals. Delivery/read receipts are deliberately a different
@@ -64,8 +79,8 @@ client.readNotificationPage = async (identity, options) => {
   return { cursor: 42, events: [peerReceipt, unrelatedLifecycleEvent, roomReceipt] };
 };
 const notificationSignal = new AbortController().signal;
-const notificationPage = await runtime.readNotificationPage('Messenger', 17, notificationSignal);
-assert.deepEqual(notificationRequest, { identity: 'Messenger', since: 17, signal: notificationSignal },
+const notificationPage = await runtime.readNotificationPage(aid('Messenger'), 17, notificationSignal);
+assert.deepEqual(notificationRequest, { identity: aid('Messenger'), since: 17, signal: notificationSignal },
   'same SDK client reads the unfiltered page without the receipt-dropping inbound selector');
 assert.deepEqual(notificationPage, { cursor: 42, events: [peerReceipt, roomReceipt] },
   'one raw notification cursor preserves ordinary-chat and Cowork-room receipts without lifecycle invalidation');
@@ -108,59 +123,59 @@ let advertisedCommands = [{
   input_schema: { type: 'object', required: [''], properties: { '': { type: 'string' } } },
 }];
 const historyClient = {
-  listContacts: async () => ({ contacts: [{ principalCid: PEER, name: 'Peer', remote: 'Peer', address: PEER_ADDRESS, type: 'agent' }], origins: {} }),
+  listContacts: async () => ({ contacts: [{ principalCid: PEER, name: 'Peer', introducedAs: 'Peer', agentId: aid('Peer'), address: PEER_ADDRESS, type: 'agent' }], origins: {} }),
   listHistory: async (query) => {
     if (query.before_seq === 7) {
-      assert.deepEqual(query, { peer_cid: PEER, peer_identity: 'Peer', before_seq: 7, limit: 2 });
+      assert.deepEqual(query, { peer_cid: PEER, peer_agent_id: aid('Peer'), before_seq: 7, limit: 2 });
       return {
-        items: [{ type: 'message', seq: 6, direction: 'in', wire_id: 'W6', peer: { id: PEER, name: 'Peer' }, peer_identity: 'Peer', text: 'older', date: 'D6', inbox_state: 'read', delivery_state: null, reply_to: null }],
+        items: [{ type: 'message', seq: 6, direction: 'in', wire_id: 'W6', peer: { id: PEER, name: 'Peer' }, peer_agent_id: aid('Peer'), text: 'older', date: 'D6', inbox_state: 'read', delivery_state: null, reply_to: null }],
         next_cursor: null,
       };
     }
     if (query.limit === 1) {
-      assert.deepEqual(query, { peer_cid: PEER, peer_identity: 'Peer', limit: 1 });
+      assert.deepEqual(query, { peer_cid: PEER, peer_agent_id: aid('Peer'), limit: 1 });
       return {
-        items: [{ type: 'message', seq: 8, direction: 'in', wire_id: 'W8', peer: { id: PEER, name: 'Peer' }, peer_identity: 'Peer', text: 'new', date: 'D8', inbox_state: 'unread', delivery_state: null, reply_to: null }],
+        items: [{ type: 'message', seq: 8, direction: 'in', wire_id: 'W8', peer: { id: PEER, name: 'Peer' }, peer_agent_id: aid('Peer'), text: 'new', date: 'D8', inbox_state: 'unread', delivery_state: null, reply_to: null }],
         next_cursor: 8,
       };
     }
-    assert.deepEqual(query, { peer_cid: PEER, peer_identity: 'Peer', before_seq: undefined, limit: 2 });
+    assert.deepEqual(query, { peer_cid: PEER, peer_agent_id: aid('Peer'), before_seq: undefined, limit: 2 });
     return {
       items: [
-        { type: 'message', seq: 8, direction: 'in', wire_id: 'W8', peer: { id: PEER, name: 'Peer' }, peer_identity: 'Peer', text: 'new', date: 'D8', status: 'unread', delivery_state: null, reply_to: null },
-        { type: 'message', seq: 7, direction: 'out', wire_id: 'W7', peer: { id: PEER, name: 'Peer' }, peer_identity: 'Peer', text: 'old', date: 'D7', status: 'sent', delivery_state: 'delivered', reply_to: null },
+        { type: 'message', seq: 8, direction: 'in', wire_id: 'W8', peer: { id: PEER, name: 'Peer' }, peer_agent_id: aid('Peer'), text: 'new', date: 'D8', status: 'unread', delivery_state: null, reply_to: null },
+        { type: 'message', seq: 7, direction: 'out', wire_id: 'W7', peer: { id: PEER, name: 'Peer' }, peer_agent_id: aid('Peer'), text: 'old', date: 'D7', status: 'sent', delivery_state: 'delivered', reply_to: null },
       ],
       next_cursor: 7,
     };
   },
-  getHistorySummary: async ({ peer_cid, peer_identity }) => {
+  getHistorySummary: async ({ peer_cid, peer_agent_id }) => {
     assert.equal(peer_cid, PEER);
-    assert.equal(peer_identity, 'Peer');
+    assert.equal(peer_agent_id, aid('Peer'));
     return { total: 8, unread: 3 };
   },
   listIncomingMessages: async () => [
-    { wire_id: 'A1', from: { id: PEER, name: 'Peer' }, peer_identity: 'Peer', status: 'unread' },
-    { wire_id: 'B1', from: { id: OTHER, name: 'Other' }, peer_identity: 'Other', status: 'unread' },
-    { wire_id: 'A2', from: { id: PEER, name: 'Peer' }, peer_identity: 'Peer', status: 'unread' },
+    { wire_id: 'A1', from: { id: PEER, name: 'Peer' }, peer_agent_id: aid('Peer'), status: 'unread' },
+    { wire_id: 'B1', from: { id: OTHER, name: 'Other' }, peer_agent_id: aid('Other'), status: 'unread' },
+    { wire_id: 'A2', from: { id: PEER, name: 'Peer' }, peer_agent_id: aid('Peer'), status: 'unread' },
   ],
   getMessages: async (input) => {
     reads.push(input);
     return { messages: input.wire_ids.map((wire_id) => ({ wire_id })) };
   },
-  listContactCommands: async ({ contact }) => {
-    assert.equal(contact, PEER_ADDRESS);
+  listContactCommands: async ({ address }) => {
+    assert.equal(address, PEER_ADDRESS);
     return advertisedCommands;
   },
   sendCommand: async (input) => {
     commandsSent.push(input);
     return { kind: 'e2e', wireId: 'CMD-WIRE-1' };
   },
-  listFiles: async ({ peer_cid, peer_identity, before_seq, limit }) => {
-    assert.deepEqual({ peer_cid, peer_identity, before_seq, limit }, { peer_cid: PEER, peer_identity: 'Peer', before_seq: undefined, limit: 200 });
+  listFiles: async ({ peer_cid, peer_agent_id, before_seq, limit }) => {
+    assert.deepEqual({ peer_cid, peer_agent_id, before_seq, limit }, { peer_cid: PEER, peer_agent_id: aid('Peer'), before_seq: undefined, limit: 200 });
     return {
       items: [
-        { seq: 12, wire_id: 'F2', direction: 'in', peer: { id: PEER, name: 'Peer' }, peer_identity: 'Peer', from: { id: PEER, name: 'Peer' }, filename: 'Photo.PNG', mime: 'image/png', byte_length: 2, sha256: 'B', date: 'D12', kind: 'file', inbox_state: 'unread', reply_to: null },
-        { seq: 10, wire_id: 'F1', direction: 'out', peer: { id: PEER, name: 'Peer' }, peer_identity: 'Peer', from: { id: SELF, name: 'Messenger' }, filename: 'photo.png', mime: 'image/png', byte_length: 1, sha256: 'A', date: 'D10', kind: 'file', inbox_state: 'read', reply_to: null },
+        { seq: 12, wire_id: 'F2', direction: 'in', peer: { id: PEER, name: 'Peer' }, peer_agent_id: aid('Peer'), from: { id: PEER, name: 'Peer', address: PEER_ADDRESS }, filename: 'Photo.PNG', mime: 'image/png', byte_length: 2, sha256: 'B', date: 'D12', kind: 'file', inbox_state: 'unread', reply_to: null },
+        { seq: 10, wire_id: 'F1', direction: 'out', peer: { id: PEER, name: 'Peer' }, peer_agent_id: aid('Peer'), from: { id: SELF, name: 'Messenger', address: SELF_ADDRESS }, filename: 'photo.png', mime: 'image/png', byte_length: 1, sha256: 'A', date: 'D10', kind: 'file', inbox_state: 'read', reply_to: null },
       ],
       next_cursor: null,
     };
@@ -194,21 +209,21 @@ const unsupported = { supported: false, enabled: false, channel: null, failedAt:
 assert.deepEqual(await request('GET', '/api/status-telegram'), unsupported);
 assert.deepEqual(await request('POST', '/api/status-telegram', { route: 'dm' }), unsupported);
 
-const page = await request('GET', '/api/conversations/Peer/page?limit=2');
+const page = await request('GET', `/api/conversations/${PEER_PATH}/page?limit=2`);
 assert.equal(page.total, 8);
 assert.equal(page.unread, 3);
 assert.equal(page.nextBefore, '7');
 assert.deepEqual(page.messages.map((row) => row.wire_id), ['W7', 'W8'], 'daemon newest-first history is projected to browser chronological order');
 
-const older = await request('GET', '/api/conversations/Peer/page?limit=2&before=7');
+const older = await request('GET', `/api/conversations/${PEER_PATH}/page?limit=2&before=7`);
 assert.deepEqual(older.messages.map((row) => row.wire_id), ['W6']);
 assert.equal(older.preview, 'new', 'an older page retains the newest whole-dialog preview');
 
-const marked = await request('POST', '/api/conversations/Peer/read', {});
+const marked = await request('POST', `/api/conversations/${PEER_PATH}/read`, {});
 assert.equal(marked.marked, 2);
 assert.deepEqual(reads, [{ wire_ids: ['A1', 'A2'] }], 'reading Peer never consumes unread messages from another identity contact');
 
-const catalog = await request('GET', '/api/contacts/Peer/commands');
+const catalog = await request('GET', `/api/contacts/${PEER_PATH}/commands`);
 assert.equal(catalog.recipient_cid, PEER_ADDRESS);
 assert.match(catalog.fingerprint, /^[A-Za-z0-9_-]{43}$/);
 assert.deepEqual(catalog.commands.map((entry) => entry.name), ['notes.create']);
@@ -225,7 +240,7 @@ assert.equal(commandSend.wire_id, 'CMD-WIRE-1');
 assert.equal(commandSend.delivery, 'e2e');
 assert.equal(commandSend.status, 'accepted');
 assert.equal(commandSend.deduplicated, false);
-assert.deepEqual(commandsSent, [{ contact: PEER_ADDRESS, command: 'notes.create', arguments: { '': '' } }],
+assert.deepEqual(commandsSent, [{ address: PEER_ADDRESS, command: 'notes.create', arguments: { '': '' } }],
   'typed send revalidates the CID-bound catalog and preserves empty-string keys');
 
 const replay = await request('POST', '/api/commands/send', {
@@ -268,7 +283,7 @@ for (const invalidArguments of [undefined, { tooLarge: 'x'.repeat(65_537) },
   assert.equal(invalid.statusCode, 400, 'missing, oversized, and over-deep arguments are client errors');
 }
 
-const files = await request('GET', '/api/conversations/Peer/files');
+const files = await request('GET', `/api/conversations/${PEER_PATH}/files`);
 assert.deepEqual(files.files.map((row) => ({ wire_id: row.wire_id, version: row.version, available: row.available })), [
   { wire_id: 'F1', version: 1, available: true },
   { wire_id: 'F2', version: 2, available: false },

@@ -406,7 +406,7 @@ export async function start(
     log.info('shared daemon ready');
 
     const bound = await bindIdentity(runtime, cfg);
-    log.info(`bound shared-daemon identity ${bound.address}`);
+    log.info(`bound shared-daemon identity ${bound.name} (${bound.address})`);
 
     const push = PushStore.open(cfg.stateDir, bound.address);
     log.info(`push state ready (${push.bindingCount} active subscription(s), queue=${push.queueStats().pending})`);
@@ -437,7 +437,7 @@ export async function start(
         return base.admit(record, ...rest);
       } };
     }
-    watcher = startWatcher(runtime.client, cfg.identity, push, log, events, {
+    watcher = startWatcher(runtime.client, bound.id, push, log, events, {
       delivery: notificationDeliveryWithStatuses ?? notificationDelivery,
       readPage: runtime.readNotificationPage,
     });

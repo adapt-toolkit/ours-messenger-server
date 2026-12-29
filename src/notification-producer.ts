@@ -20,7 +20,7 @@ export class MessengerNotificationProducer {
       if (owner?.cid === remote.cid) {
         if (!client.listIdentities) return undefined;
         return (await client.listIdentities()).some((row) =>
-          samePeer(remote, { cid: row.principalCid, name: row.name }));
+          samePeer(remote, { cid: row.principalCid, agentId: row.id }));
       }
       if (!client.listContacts) return undefined;
       const view = await client.listContacts();

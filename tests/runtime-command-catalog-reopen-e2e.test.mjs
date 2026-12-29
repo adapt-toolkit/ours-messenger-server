@@ -30,7 +30,7 @@ try {
   const me = await provision.createIdentity({
     name: 'Me', type: 'application', bio: 'messenger', });
   const peer = new OursClient({ ...daemon.clientOptions, leaseToken: 'catalog-peer' });
-  await peer.createPrincipal({ name: 'peer' });
+  await peer.createPrincipal({ handle: 'peer' });
   const peerIdentity = await peer.createIdentity({ principal: 'peer',
     name: 'Peer', type: 'agent', bio: 'recipient', });
 

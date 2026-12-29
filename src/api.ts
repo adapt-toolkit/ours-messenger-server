@@ -24,7 +24,7 @@ import { readHumanProfile, writeHumanProfile, workspaceProfile } from './workspa
 //     server's own WebPush queue or the standalone Notifications HTTP service.
 //
 //   * NO HIERARCHY, LOCAL CONTACT BOOK, INTRODUCTIONS OR WORKSPACE PROOF. A peer is
-//     an address `name@<principal CID>`; workspaces are bound by the host and the
+//     an address `<agentId>@<principalCid>`; workspaces are bound by the host and the
 //     App without an Ours contact.
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -69,7 +69,7 @@ export interface ApiDeps {
   readonly events: MessengerEventBus;
   /** The bound identity's principal CID (shared by every identity of its principal). */
   readonly identityCid: string;
-  /** The bound identity's address `name@<principal CID>`: the key of its Messenger state. */
+  /** The bound identity's address `<agentId>@<principalCid>`: the key of its Messenger state. */
   readonly identityKey: string;
   /** Retire one contact's notifications by its address. */
   readonly retireContactNotifications?: (address: string) => void;
@@ -86,7 +86,7 @@ const resourceConnections = new WeakMap<ApiDeps, ResourceConnections>();
 function resourceService(deps: ApiDeps): ResourceConnections {
   let service = resourceConnections.get(deps);
   if (!service) {
-    service = new ResourceConnections({ client: deps.runtime.client, identity: deps.config.identity,
+    service = new ResourceConnections({ client: deps.runtime.client, identityId: parseAddress(deps.identityKey)!.agentId,
       identityCid: deps.identityCid, identityKey: deps.identityKey, stateDir: deps.config.stateDir,
       project: (descriptor, signal, source) => projectResourceView(deps, descriptor, signal, source) });
     resourceConnections.set(deps, service);
@@ -282,8 +282,10 @@ function publicIdentity(value: unknown): Readonly<Record<string, string>> {
   const out: Record<string, string> = {};
   if (typeof identity.principalCid === 'string') out.principalCid = identity.principalCid;
   if (typeof identity.principal === 'string') out.principal = identity.principal;
+  if (typeof identity.principalName === 'string') out.principalName = identity.principalName;
+  if (typeof identity.id === 'string') out.agentId = identity.id;
   if (typeof identity.name === 'string') out.name = identity.name;
-  if (typeof identity.principalCid === 'string' && typeof identity.name === 'string') out.address = `${identity.name}@${identity.principalCid}`;
+  if (typeof identity.address === 'string') out.address = identity.address;
   if (typeof identity.type === 'string') out.type = identity.type;
   if (typeof identity.bio === 'string') out.bio = identity.bio;
   return out;
@@ -311,53 +313,46 @@ function publicFetchedFiles(value: unknown): Readonly<Record<string, unknown>> {
   };
 }
 
-/** Preserve the SDK contact row and add its address and the label presentation surfaces should render. */
+/** Preserve the SDK contact row and add the name presentation surfaces should render. */
 export function presentContacts(value: Awaited<ReturnType<OursClient['listContacts']>>) {
   return {
-    contacts: value.contacts.map(({ name, remote, principalCid, type, address }) => ({
-      name, remote, principalCid, type, address, display_name: contactDisplayName(name) as string,
-    })),
+    contacts: value.contacts.map((row) => ({ ...row, display_name: contactDisplayName(row.name) as string })),
     origins: value.origins,
   };
 }
 
 interface ResolvedPeer extends PeerAddress {
   readonly address: string;
+  /** The agent name the invite carried; '' without a contact row. Cowork room names are read from it. */
   readonly announcedName: string;
 }
 
 /**
- * Resolve a browser `contact` to exactly one contact row: its address `name@<principal CID>`, its
- * display name. An explicit address can also address retained history or a local identity without
- * a contact row.
+ * The peer a browser `contact` names. It is always the address of the row the person chose: contact names
+ * repeat and may themselves look like an address, so a name is refused, never tried. An address without a
+ * contact row can still select retained history or a local identity.
  */
 async function resolveContact(client: OursClient, contact: string): Promise<ResolvedPeer> {
-  const rows = (await client.listContacts()).contacts.flatMap((row) => {
-    const address = contactPeer(row);
-    return address ? [{ address, display: row.name }] : [];
-  });
-  const exact = parseAddress(contact);
-  const matches = exact ? rows.filter((row) => samePeer(row.address, exact))
-    : rows.filter((row) => row.display === contact);
-  if (matches.length > 1) throw new HttpError(409, 'contact is ambiguous; use its address name@<principal CID>');
-  if (matches.length === 0) {
-    if (exact) return { ...exact, address: formatAddress(exact), announcedName: exact.name };
-    throw new HttpError(404, 'no such contact');
-  }
-  const [row] = matches;
-  return { ...row.address, address: formatAddress(row.address), announcedName: row.address.name };
+  const address = contactAddress(contact);
+  const row = (await client.listContacts()).contacts.find((candidate) => samePeer(contactPeer(candidate), address));
+  return { ...address, address: formatAddress(address), announcedName: row?.introducedAs ?? '' };
+}
+function contactAddress(contact: string): PeerAddress {
+  const address = parseAddress(contact);
+  if (!address) throw bad('contact must be an address <agentId>@<principalCid>, not a name');
+  return address;
 }
 
 type CanonicalPeer = NonNullable<import('./conversation.js').ConversationPage['peer']>;
-function canonicalPeer(cid: string, name: string): CanonicalPeer {
-  const address = peerOf(cid, name);
-  if (!address) throw bad('peer must be a 64-hex principal CID and an identity name');
-  return { kind: 'address', cid: address.cid, name: address.name };
+function canonicalPeer(cid: string, agentId: string): CanonicalPeer {
+  const address = peerOf(cid, agentId);
+  if (!address) throw bad('peer must be a 64-hex principal CID and an agent ID');
+  return { kind: 'address', ...address };
 }
 function canonicalPeerAddress(value: string): CanonicalPeer {
   const address = parseAddress(value);
-  if (!address) throw bad('peer must be an address name@<principal CID>');
-  return { kind: 'address', cid: address.cid, name: address.name };
+  if (!address) throw bad('peer must be an address <agentId>@<principalCid>');
+  return { kind: 'address', ...address };
 }
 
 /** Explicit address callers never consult the mutable display-name directory. */
@@ -374,9 +369,9 @@ async function projectConversationPage(client: OursClient, contact: string, quer
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
     throw new ConversationPageError(`limit must be an integer in 1..200, got ${String(rawLimit)}`);
   }
-  const peer = pin ? { cid: pin.cid, name: pin.name, announcedName: pin.name } : await resolveContact(client, contact);
+  const peer = pin ? { cid: pin.cid, agentId: pin.agentId, announcedName: '' } : await resolveContact(client, contact);
   const before = beforeSequence(query.get('before') ?? undefined);
-  const selector = { peer_cid: peer.cid, peer_identity: peer.name };
+  const selector = { peer_cid: peer.cid, peer_agent_id: peer.agentId };
   const [history, summary, newest] = await Promise.all([
     client.listHistory({ ...selector, before_seq: before, limit }),
     client.getHistorySummary(selector),
@@ -392,7 +387,7 @@ async function projectConversationPage(client: OursClient, contact: string, quer
 }
 
 async function markPeerRead(client: OursClient, contact: string, address: PeerAddress) {
-  const unread = (await client.listIncomingMessages()).filter((row) => samePeer(peerOf(row.from.id, row.peer_identity), address));
+  const unread = (await client.listIncomingMessages()).filter((row) => samePeer(peerOf(row.from.id, row.peer_agent_id), address));
   let marked = 0;
   for (let offset = 0; offset < unread.length; offset += 200) {
     const wireIds = unread.slice(offset, offset + 200).map((row) => row.wire_id);
@@ -412,16 +407,16 @@ function beforeSequence(raw: string | undefined): number | undefined {
   return value;
 }
 
-async function listAllFiles(client: OursClient, address: PeerAddress, signal?: AbortSignal, identity?: { cid: string; name: string }): Promise<HistoryFile[]> {
+async function listAllFiles(client: OursClient, address: PeerAddress, signal?: AbortSignal): Promise<HistoryFile[]> {
   const files: HistoryFile[] = [];
   let bytes = 0;
   let before: number | undefined;
   for (;;) {
     signal?.throwIfAborted();
-    const page = await client.listFiles({ peer_cid: address.cid, peer_identity: address.name, before_seq: before, limit: 200 });
+    const page = await client.listFiles({ peer_cid: address.cid, peer_agent_id: address.agentId, before_seq: before, limit: 200 });
     signal?.throwIfAborted();
     if (signal) {
-      bytes += Buffer.byteLength(JSON.stringify(page.items.map(row => publicMediaRecord(row, identity!, 1))));
+      bytes += Buffer.byteLength(JSON.stringify(page.items.map(row => publicMediaRecord(row, 1))));
       if (bytes > RESOURCE_ASSEMBLY_BYTES) throw new Error('resource assembly limit exceeded');
       if (page.next_cursor !== null && (!page.items.length || !Number.isSafeInteger(page.next_cursor)
           || (before !== undefined && page.next_cursor >= before))) throw new Error('invalid file continuation');
@@ -434,7 +429,6 @@ async function listAllFiles(client: OursClient, address: PeerAddress, signal?: A
 
 function publicMediaRecord(
   row: HistoryFile,
-  identity: { readonly cid: string; readonly name: string },
   version: number,
 ): Readonly<Record<string, unknown>> {
   const inbound = row.direction === 'in';
@@ -444,10 +438,10 @@ function publicMediaRecord(
   return {
     wire_id: row.wire_id,
     contact_id: row.peer.address,
-    contact_identity: row.peer_identity,
+    contact_agent_id: row.peer_agent_id,
     dir: row.direction,
-    sender_id: inbound ? row.peer.address : formatAddress(identity),
-    sender_name: inbound ? row.peer.name : identity.name,
+    sender_id: row.from.address,
+    sender_name: row.from.name,
     filename: row.filename,
     logical_name: row.filename.normalize('NFC').toLocaleLowerCase('en-US'),
     version,
@@ -576,17 +570,20 @@ async function serveEvents(req: IncomingMessage, res: ServerResponse, deps: ApiD
   }
 }
 
+async function ownIdentities(client: OursClient, deps: ApiDeps) {
+  return (await client.listIdentities()).filter((row) => row.principalCid === deps.identityCid);
+}
 async function projectIdentityResource(client: OursClient, deps: ApiDeps) { return ({...publicIdentity(await client.currentIdentity()),humanProfile:readHumanProfile(deps.config.stateDir,deps.identityKey)}); }
 
 async function projectCommandResource(client: OursClient, deps: ApiDeps, params: Record<string, string>) {
   if (deps.config.typedCommands === false) throw new HttpError(404, 'Typed commands are disabled');
   const peer = await resolveContact(client, params.contact);
-  return projectCatalog(peer.address, await client.listContactCommands({ contact: peer.address }));
+  return projectCatalog(peer.address, await client.listContactCommands({ address: peer.address }));
 }
 
-async function projectFilesResource(client: OursClient, deps: ApiDeps, params: Record<string, string>, signal?: AbortSignal, pin?: CanonicalPeer) {
+async function projectFilesResource(client: OursClient, params: Record<string, string>, signal?: AbortSignal, pin?: CanonicalPeer) {
   const peer = pin ?? await resolveContact(client, params.contact);
-  const files = (await listAllFiles(client, peer, signal, { cid: deps.identityCid, name: deps.config.identity })).reverse();
+  const files = (await listAllFiles(client, peer, signal)).reverse();
   const versions = new Map<string, number>();
   return {
     contact: params.contact,
@@ -595,10 +592,7 @@ async function projectFilesResource(client: OursClient, deps: ApiDeps, params: R
       const logicalName = row.filename.normalize('NFC').toLocaleLowerCase('en-US');
       const version = (versions.get(logicalName) ?? 0) + 1;
       versions.set(logicalName, version);
-      return publicMediaRecord(row, {
-        cid: deps.identityCid,
-        name: deps.config.identity,
-      }, version);
+      return publicMediaRecord(row, version);
     }),
   };
 }
@@ -611,14 +605,14 @@ export async function projectResourceView(deps: ApiDeps, input: ResourceDescript
   switch (descriptor.resource) {
     case 'contacts': return presentContacts(await client.listContacts());
     case 'identity': return projectIdentityResource(client, deps);
-    case 'files': return projectFilesResource(client, deps, { contact: descriptor.entityId! }, signal,
+    case 'files': return projectFilesResource(client, { contact: descriptor.entityId! }, signal,
       descriptor.addressing === 'address' ? canonicalPeerAddress(descriptor.entityId!) : undefined);
     case 'commands': return projectCommandResource(client, deps, { contact: descriptor.entityId! });
     case 'activity': return projectActivity(client, signal, source);
     case 'statuses': return listFeed(statusService(deps).store, { kind: 'global' }, { limit: FEED_PAGE_MAX });
     case 'messages': {
       const pin = descriptor.addressing === 'address' ? canonicalPeerAddress(descriptor.entityId!) : undefined;
-      const peer = pin ? { cid: pin.cid, name: pin.name, announcedName: pin.name } : await resolveContact(client, descriptor.entityId!);
+      const peer = pin ? { cid: pin.cid, agentId: pin.agentId, announcedName: '' } : await resolveContact(client, descriptor.entityId!);
       const page = await projectMessageWindow(client, peer, peer.announcedName, descriptor.window!, signal, pin ? { preview: false } : {});
       return { ...page, contact: descriptor.entityId!, ...(pin ? { peer: pin } : {}) };
     }
@@ -682,7 +676,7 @@ const ROUTES: Record<string, Handler> = {
   'POST /api/messages/send': async ({ client, body }) => {
     const reply = replyReference(body);
     const result = await client.sendMessage({
-      contact: str(body, 'contact'),
+      address: formatAddress(contactAddress(str(body, 'contact'))),
       text: str(body, 'text'),
       reply_to_wire_id: reply?.wire_id,
       reply_to_sentence: reply?.sentence,
@@ -797,7 +791,7 @@ const ROUTES: Record<string, Handler> = {
       }
       throw error;
     }
-    const current = projectCatalog(peer.address, await client.listContactCommands({ contact: peer.address }));
+    const current = projectCatalog(peer.address, await client.listContactCommands({ address: peer.address }));
     if (current.fingerprint !== fingerprint || !current.commands.some((entry) => entry.name === command)) {
       throw new HttpError(409, 'Command catalog changed; refresh before sending');
     }
@@ -817,7 +811,7 @@ const ROUTES: Record<string, Handler> = {
       throw error;
     }
     if (!reservation.fresh) return { ...reservation.record, deduplicated: true };
-    const result = await client.sendCommand({ contact: peer.address, command, arguments: body.arguments });
+    const result = await client.sendCommand({ address: peer.address, command, arguments: body.arguments });
     const completed = store.complete(invocationId, {
       wire_id: outcomeWireId(result) ?? null,
       delivery: outcomeKind(result) ?? 'unknown',
@@ -835,7 +829,7 @@ const ROUTES: Record<string, Handler> = {
     const safeMime = mime(body);
     const reply = replyReference(body);
     const result = await client.sendFile({
-      contact,
+      address: formatAddress(contactAddress(contact)),
       data_base64: dataBase64,
       filename: safeFilename,
       mime: safeMime,
@@ -848,7 +842,7 @@ const ROUTES: Record<string, Handler> = {
   // ---- conversations: THE NON-CONSUMING READ PATH --------------------------
   'GET /api/conversations/:contact': async ({ client, params }) => {
     const peer = await resolveContact(client, params.contact);
-    const selector = { peer_cid: peer.cid, peer_identity: peer.name };
+    const selector = { peer_cid: peer.cid, peer_agent_id: peer.agentId };
     const history = await client.listHistory({ ...selector, limit: 200 });
     return {
       messages: projectHistoryPage(params.contact, history, await client.getHistorySummary(selector), {
@@ -860,22 +854,22 @@ const ROUTES: Record<string, Handler> = {
   'GET /api/conversations/:contact/page': async ({ client, params, query }) =>
     projectConversationPage(client, params.contact, query),
 
-  // A peer is an address: principal CID plus identity name. Distinct strict paths fail before
+  // A peer is an address: principal CID plus agent ID. Distinct strict paths fail before
   // mutation on an older service; never alias-fallback.
-  'GET /api/peers/:cid/:name': async ({ client, params, query }) => {
-    const peer = canonicalPeer(params.cid, params.name);
+  'GET /api/peers/:cid/:agentId': async ({ client, params, query }) => {
+    const peer = canonicalPeer(params.cid, params.agentId);
     return projectConversationPage(client, formatAddress(peer), query, peer);
   },
-  'GET /api/peers/:cid/:name/page': async ({ client, params, query }) => {
-    const peer = canonicalPeer(params.cid, params.name);
+  'GET /api/peers/:cid/:agentId/page': async ({ client, params, query }) => {
+    const peer = canonicalPeer(params.cid, params.agentId);
     return projectConversationPage(client, formatAddress(peer), query, peer);
   },
-  'GET /api/peers/:cid/:name/files': async ({ client, deps, params }) => {
-    const peer = canonicalPeer(params.cid, params.name);
-    return projectFilesResource(client, deps, { contact: formatAddress(peer) }, undefined, peer);
+  'GET /api/peers/:cid/:agentId/files': async ({ client, deps, params }) => {
+    const peer = canonicalPeer(params.cid, params.agentId);
+    return projectFilesResource(client, { contact: formatAddress(peer) }, undefined, peer);
   },
-  'POST /api/peers/:cid/:name/read': async ({ client, params }) => {
-    const peer = canonicalPeer(params.cid, params.name);
+  'POST /api/peers/:cid/:agentId/read': async ({ client, params }) => {
+    const peer = canonicalPeer(params.cid, params.agentId);
     return { ...await markPeerRead(client, formatAddress(peer), peer), peer };
   },
 
@@ -884,7 +878,7 @@ const ROUTES: Record<string, Handler> = {
     const receipts: Record<string, 'delivered' | 'read'> = {};
     let before: number | undefined;
     for (;;) {
-      const page = await client.listHistory({ peer_cid: peer.cid, peer_identity: peer.name, direction: 'out', before_seq: before, limit: 200 });
+      const page = await client.listHistory({ peer_cid: peer.cid, peer_agent_id: peer.agentId, direction: 'out', before_seq: before, limit: 200 });
       for (const row of page.items) {
         if (row.delivery_state === 'delivered' || row.delivery_state === 'read') {
           receipts[row.wire_id] = row.delivery_state;
@@ -919,18 +913,18 @@ const ROUTES: Record<string, Handler> = {
   },
 
   'POST /api/contacts/add': async ({ client, body }) =>
-    client.addContact({ invite: str(body, 'invite'), name: optStr(body, 'name') }),
+    // Waits for the inviter, so that the page never offers a name that only the invite claims.
+    client.addContact({ invite: str(body, 'invite'), name: optStr(body, 'name'), wait_ms: 8000 }),
 
   'POST /api/contacts/remove': async ({ client, body, deps }) => {
-    const contact = str(body, 'contact');
-    const canonical = deps.retireContactNotifications ? (await resolveContact(client, contact)).address : contact;
-    const result = await client.removeContact({ contact: canonical });
-    deps.retireContactNotifications?.(canonical);
+    const { address } = await resolveContact(client, str(body, 'contact'));
+    const result = await client.removeContact({ address });
+    deps.retireContactNotifications?.(address);
     return result;
   },
 
   'POST /api/contacts/rename': async ({ client, body }) =>
-    client.renameContact({ contact: str(body, 'contact'), name: str(body, 'name') }),
+    client.renameContact({ address: formatAddress(contactAddress(str(body, 'contact'))), name: str(body, 'name') }),
 
   // ---- invites -------------------------------------------------------------
   'POST /api/invites': async ({ client, body }) => {
@@ -957,7 +951,21 @@ const ROUTES: Record<string, Handler> = {
     return writeHumanProfile(deps.config.stateDir,deps.identityKey,profile);
   },
 
-  'GET /api/identities': async ({ client }) => client.listIdentities(),
+  // One daemon can host several principals. The person using this Messenger is the bound
+  // one; agents of the others are strangers here and appear only as accepted contacts.
+  'GET /api/identities': async ({ client, deps }) => ownIdentities(client, deps),
+
+  // Changes the name of one of this principal's agents. Its address stays the
+  // same and no contact is told, so nothing else here has to change with it.
+  'POST /api/identities/rename': async ({ client, body, deps }) => {
+    const target = parseAddress(str(body, 'address'));
+    if (!target) throw bad('address must be a full agent address');
+    const address = formatAddress(target);
+    const own = (await ownIdentities(client, deps)).find((row) => row.address === address);
+    if (!own) throw new HttpError(404, 'no such agent on this computer');
+    const { id, name } = await client.renameAgent({ id: own.id, newName: str(body, 'name') });
+    return { id, name };
+  },
 
   'POST /api/identity/bio': async ({ client, body }) => {
     const bio = body.bio;
@@ -974,7 +982,7 @@ const ROUTES: Record<string, Handler> = {
   // ---- files ---------------------------------------------------------------
   'GET /api/files/incoming': async ({ client }) => client.listIncomingFiles(),
 
-  'GET /api/conversations/:contact/files': async ({ client, deps, params }) => projectFilesResource(client, deps, params),
+  'GET /api/conversations/:contact/files': async ({ client, deps, params }) => projectFilesResource(client, params),
 
   'POST /api/files/fetch': async ({ client, body }) => {
     const ids = body.wire_ids;
@@ -1208,7 +1216,7 @@ export async function serveApi(req: IncomingMessage, res: ServerResponse, deps: 
       const baseline = await resourceService(deps).bound(connectionId, viewId, Number(epoch), baselineId);
       const descriptor = baseline.descriptor;
       const route = descriptor.addressing === 'address'
-        ? descriptor.resource === 'files' ? 'GET /api/peers/:cid/:name/files' : 'GET /api/peers/:cid/:name/page'
+        ? descriptor.resource === 'files' ? 'GET /api/peers/:cid/:agentId/files' : 'GET /api/peers/:cid/:agentId/page'
         : descriptor.resource === 'contacts' ? 'GET /api/contacts'
         : descriptor.resource === 'activity' ? 'GET /api/activity'
         : descriptor.resource === 'statuses' ? 'GET /api/statuses'
@@ -1217,7 +1225,7 @@ export async function serveApi(req: IncomingMessage, res: ServerResponse, deps: 
             : descriptor.resource === 'files' ? 'GET /api/conversations/:contact/files' : 'GET /api/conversations/:contact/page';
       const allowedQuery = descriptor.resource === 'messages' && [...url.searchParams.keys()].every(key => key === 'limit')
         && (!url.searchParams.has('limit') || (url.searchParams.getAll('limit').length === 1 && Number(url.searchParams.get('limit')) === descriptor.window!.limit));
-      const peerParam = hit.params.cid === undefined ? undefined : peerOf(hit.params.cid, hit.params.name);
+      const peerParam = hit.params.cid === undefined ? undefined : peerOf(hit.params.cid, hit.params.agentId);
       if (hit.params.cid !== undefined && !peerParam) throw bad('invalid peer address');
       const entity = hit.params.cid === undefined ? hit.params.contact : peerParam ? formatAddress(peerParam) : undefined;
       if (hit.key !== route || (descriptor.entityId !== undefined && descriptor.entityId !== entity)
