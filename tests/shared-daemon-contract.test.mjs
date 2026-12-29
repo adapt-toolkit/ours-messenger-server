@@ -10,7 +10,7 @@ import { MessengerEventBus } from '../src/events.ts';
 import { ConfigurationError } from '../src/security.ts';
 
 const SELF = 'A'.repeat(64), PEER = 'B'.repeat(64), OTHER = 'C'.repeat(64);
-const SELF_ADDRESS = `${aid('Messenger')}@${SELF}`, PEER_ADDRESS = `${aid('Peer')}@${PEER}`, OTHER_ADDRESS = `${aid('Other')}@${OTHER}`;
+const SELF_ADDRESS = `${aid('Messenger')}@${SELF}`, PEER_ADDRESS = `${aid('Peer')}@${PEER}`, OTHER_ADDRESS = `${aid('Other')}@${OTHER}`, PEER_PATH = encodeURIComponent(PEER_ADDRESS);
 const BUILD = {
   name: '@ours.network/messenger-server', version: '0.1.0',
   sha: '1111111111111111111111111111111111111111', dirty: false,
@@ -209,21 +209,21 @@ const unsupported = { supported: false, enabled: false, channel: null, failedAt:
 assert.deepEqual(await request('GET', '/api/status-telegram'), unsupported);
 assert.deepEqual(await request('POST', '/api/status-telegram', { route: 'dm' }), unsupported);
 
-const page = await request('GET', '/api/conversations/Peer/page?limit=2');
+const page = await request('GET', `/api/conversations/${PEER_PATH}/page?limit=2`);
 assert.equal(page.total, 8);
 assert.equal(page.unread, 3);
 assert.equal(page.nextBefore, '7');
 assert.deepEqual(page.messages.map((row) => row.wire_id), ['W7', 'W8'], 'daemon newest-first history is projected to browser chronological order');
 
-const older = await request('GET', '/api/conversations/Peer/page?limit=2&before=7');
+const older = await request('GET', `/api/conversations/${PEER_PATH}/page?limit=2&before=7`);
 assert.deepEqual(older.messages.map((row) => row.wire_id), ['W6']);
 assert.equal(older.preview, 'new', 'an older page retains the newest whole-dialog preview');
 
-const marked = await request('POST', '/api/conversations/Peer/read', {});
+const marked = await request('POST', `/api/conversations/${PEER_PATH}/read`, {});
 assert.equal(marked.marked, 2);
 assert.deepEqual(reads, [{ wire_ids: ['A1', 'A2'] }], 'reading Peer never consumes unread messages from another identity contact');
 
-const catalog = await request('GET', '/api/contacts/Peer/commands');
+const catalog = await request('GET', `/api/contacts/${PEER_PATH}/commands`);
 assert.equal(catalog.recipient_cid, PEER_ADDRESS);
 assert.match(catalog.fingerprint, /^[A-Za-z0-9_-]{43}$/);
 assert.deepEqual(catalog.commands.map((entry) => entry.name), ['notes.create']);
@@ -283,7 +283,7 @@ for (const invalidArguments of [undefined, { tooLarge: 'x'.repeat(65_537) },
   assert.equal(invalid.statusCode, 400, 'missing, oversized, and over-deep arguments are client errors');
 }
 
-const files = await request('GET', '/api/conversations/Peer/files');
+const files = await request('GET', `/api/conversations/${PEER_PATH}/files`);
 assert.deepEqual(files.files.map((row) => ({ wire_id: row.wire_id, version: row.version, available: row.available })), [
   { wire_id: 'F1', version: 1, available: true },
   { wire_id: 'F2', version: 2, available: false },

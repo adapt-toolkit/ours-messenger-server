@@ -162,5 +162,5 @@ let filePages=0;
 await assert.rejects(api.projectResourceView({runtime:{client:{
  async listContacts(){return {contacts:[PEER_ROW],pending:[]};},
  async listFiles(){filePages++;return {items:[{seq:4-filePages,wire_id:`F${filePages}`,peer:{id:'peer',name:'Peer'},from:{id:'peer',name:'Peer'},direction:'in',filename:'x'.repeat(9*1024*1024),mime:'text/plain',byte_length:1,sha256:'hash',date:'date',kind:'file',inbox_state:'unread',reply_to:null}],next_cursor:filePages<3?4-filePages:null};},
-}},config:{identity:'Human'},identityCid:'A'.repeat(64),identityKey:cid},{viewId:'files',resource:'files',entityId:'Peer'},active.signal),/assembly limit/);
+}},config:{identity:'Human'},identityCid:'A'.repeat(64),identityKey:cid},{viewId:'files',resource:'files',entityId:PEER_ROW.address},active.signal),/assembly limit/);
 assert.equal(filePages,1,'one oversized canonical file record aborts before unbounded further pages');

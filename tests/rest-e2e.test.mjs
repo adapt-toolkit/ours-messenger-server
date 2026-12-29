@@ -279,7 +279,7 @@ t.ok(!wire.includes(SECRET), 'AND THE PLAINTEXT APPEARS NOWHERE IN THE REQUEST �
 
 // ---- the read path, through the REST surface --------------------------------
 const page = await until('the message to appear in the conversation page', async () => {
-  const p = await api('GET', '/api/conversations/Peer/page?limit=10');
+  const p = await api('GET', `/api/conversations/${encodeURIComponent(peerIdentity.info.address)}/page?limit=10`);
   return p.json.messages.length ? p : undefined;
 });
 t.eq(page.json.unread, 1, 'GET …/page reports 1 unread — reading a page marks nothing');
@@ -289,7 +289,7 @@ const beforeRead = await peer.getHistoryItem({ wire_id: sentId });
 t.ok(beforeRead?.delivery_state !== 'read',
      'the peer has NO read receipt yet — the REST read path is non-consuming');
 
-const marked = await api('POST', '/api/conversations/Peer/read');
+const marked = await api('POST', `/api/conversations/${encodeURIComponent(peerIdentity.info.address)}/read`);
 t.eq(marked.json.marked, 1, 'POST …/read marks exactly the one unread entry');
 await until('the read receipt to reach the peer', async () => {
   const row = await peer.getHistoryItem({ wire_id: sentId });
@@ -411,16 +411,20 @@ t.ok(hostileResponse.headers.get('content-disposition')?.startsWith('attachment;
 t.eq(hostileResponse.headers.get('content-security-policy'), "default-src 'none'; sandbox", 'media responses deny scripts and same-origin capability in depth');
 t.eq(hostileResponse.headers.get('x-content-type-options'), 'nosniff', 'browser MIME sniffing is disabled');
 
-const bad = await api('POST', '/api/messages/send', { contact: 'Peer' });
+const bad = await api('POST', '/api/messages/send', { contact: peerIdentity.info.address });
 t.eq(bad.status, 400, 'a missing field is a 400');
 t.ok(bad.json.error.message.includes('text'), 'naming the field that was missing');
 
-const engineErr = await api('POST', '/api/messages/send', { contact: 'NoSuchContact', text: 'x' });
+const byName = await api('POST', '/api/messages/send', { contact: 'Peer', text: 'x' });
+t.eq(byName.status, 400, 'a contact name selects nobody');
+t.ok(byName.json.error.message.includes('address'), 'and the answer asks for the address');
+
+const engineErr = await api('POST', '/api/messages/send', { contact: `${'0'.repeat(32)}@${'0'.repeat(64)}`, text: 'x' });
 t.eq(engineErr.status, 400, 'an engine error is a 400');
 t.ok(typeof engineErr.json.error.code === 'string' && engineErr.json.error.code.length > 0,
      `and returns a fixed public code (${engineErr.json.error.code}) rather than raw engine text`);
 
-const badCursor = await api('GET', '/api/conversations/Peer/page?before=NOPE');
+const badCursor = await api('GET', `/api/conversations/${encodeURIComponent(peerIdentity.info.address)}/page?before=NOPE`);
 t.eq(badCursor.status, 400, 'an unresolvable page cursor is a 400, not a silent reset to the newest page');
 
 let rateLimited = false;

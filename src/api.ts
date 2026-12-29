@@ -29,7 +29,7 @@ import { readHumanProfile, writeHumanProfile, workspaceProfile } from './workspa
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { HistoryFile, OursClient, OursError } from '@ours.network/sdk';
-import { contactPeer, contactSelector, formatAddress, parseAddress, peer as peerOf, samePeer, type PeerAddress } from './peer-address.js';
+import { contactPeer, formatAddress, parseAddress, peer as peerOf, samePeer, type PeerAddress } from './peer-address.js';
 import { ConversationPageError, DEFAULT_PAGE_LIMIT, projectHistoryPage } from './conversation.js';
 import type { PushStore } from './push.js';
 import { mediaResponsePolicy } from './media-response.js';
@@ -328,25 +328,19 @@ interface ResolvedPeer extends PeerAddress {
 }
 
 /**
- * Resolve a browser `contact` to exactly one contact row: by its address, or else by its contact
- * name, which may be shared by several contacts and is then refused. An explicit address can also address retained history or a local identity without
- * a contact row.
+ * The peer a browser `contact` names. It is always the address of the row the person chose: contact names
+ * repeat and may themselves look like an address, so a name is refused, never tried. An address without a
+ * contact row can still select retained history or a local identity.
  */
 async function resolveContact(client: OursClient, contact: string): Promise<ResolvedPeer> {
-  const rows = (await client.listContacts()).contacts.flatMap((row) => {
-    const address = contactPeer(row);
-    return address ? [{ address, name: row.name, announcedName: row.introducedAs }] : [];
-  });
-  const exact = parseAddress(contact);
-  const matches = exact ? rows.filter((row) => samePeer(row.address, exact))
-    : rows.filter((row) => row.name === contact);
-  if (matches.length > 1) throw new HttpError(409, 'several contacts have this name; use the address of one of them');
-  if (matches.length === 0) {
-    if (exact) return { ...exact, address: formatAddress(exact), announcedName: '' };
-    throw new HttpError(404, 'no such contact');
-  }
-  const [row] = matches;
-  return { ...row.address, address: formatAddress(row.address), announcedName: row.announcedName };
+  const address = contactAddress(contact);
+  const row = (await client.listContacts()).contacts.find((candidate) => samePeer(contactPeer(candidate), address));
+  return { ...address, address: formatAddress(address), announcedName: row?.introducedAs ?? '' };
+}
+function contactAddress(contact: string): PeerAddress {
+  const address = parseAddress(contact);
+  if (!address) throw bad('contact must be an address <agentId>@<principalCid>, not a name');
+  return address;
 }
 
 type CanonicalPeer = NonNullable<import('./conversation.js').ConversationPage['peer']>;
@@ -576,6 +570,9 @@ async function serveEvents(req: IncomingMessage, res: ServerResponse, deps: ApiD
   }
 }
 
+async function ownIdentities(client: OursClient, deps: ApiDeps) {
+  return (await client.listIdentities()).filter((row) => row.principalCid === deps.identityCid);
+}
 async function projectIdentityResource(client: OursClient, deps: ApiDeps) { return ({...publicIdentity(await client.currentIdentity()),humanProfile:readHumanProfile(deps.config.stateDir,deps.identityKey)}); }
 
 async function projectCommandResource(client: OursClient, deps: ApiDeps, params: Record<string, string>) {
@@ -679,7 +676,7 @@ const ROUTES: Record<string, Handler> = {
   'POST /api/messages/send': async ({ client, body }) => {
     const reply = replyReference(body);
     const result = await client.sendMessage({
-      ...contactSelector(str(body, 'contact')),
+      address: formatAddress(contactAddress(str(body, 'contact'))),
       text: str(body, 'text'),
       reply_to_wire_id: reply?.wire_id,
       reply_to_sentence: reply?.sentence,
@@ -832,7 +829,7 @@ const ROUTES: Record<string, Handler> = {
     const safeMime = mime(body);
     const reply = replyReference(body);
     const result = await client.sendFile({
-      ...contactSelector(contact),
+      address: formatAddress(contactAddress(contact)),
       data_base64: dataBase64,
       filename: safeFilename,
       mime: safeMime,
@@ -916,7 +913,8 @@ const ROUTES: Record<string, Handler> = {
   },
 
   'POST /api/contacts/add': async ({ client, body }) =>
-    client.addContact({ invite: str(body, 'invite'), name: optStr(body, 'name') }),
+    // Waits for the inviter, so that the page never offers a name that only the invite claims.
+    client.addContact({ invite: str(body, 'invite'), name: optStr(body, 'name'), wait_ms: 8000 }),
 
   'POST /api/contacts/remove': async ({ client, body, deps }) => {
     const { address } = await resolveContact(client, str(body, 'contact'));
@@ -926,7 +924,7 @@ const ROUTES: Record<string, Handler> = {
   },
 
   'POST /api/contacts/rename': async ({ client, body }) =>
-    client.renameContact({ ...contactSelector(str(body, 'contact')), name: str(body, 'name') }),
+    client.renameContact({ address: formatAddress(contactAddress(str(body, 'contact'))), name: str(body, 'name') }),
 
   // ---- invites -------------------------------------------------------------
   'POST /api/invites': async ({ client, body }) => {
@@ -953,15 +951,17 @@ const ROUTES: Record<string, Handler> = {
     return writeHumanProfile(deps.config.stateDir,deps.identityKey,profile);
   },
 
-  'GET /api/identities': async ({ client }) => client.listIdentities(),
+  // One daemon can host several principals. The person using this Messenger is the bound
+  // one; agents of the others are strangers here and appear only as accepted contacts.
+  'GET /api/identities': async ({ client, deps }) => ownIdentities(client, deps),
 
   // Changes the name of one of this principal's agents. Its address stays the
   // same and no contact is told, so nothing else here has to change with it.
-  'POST /api/identities/rename': async ({ client, body }) => {
+  'POST /api/identities/rename': async ({ client, body, deps }) => {
     const target = parseAddress(str(body, 'address'));
     if (!target) throw bad('address must be a full agent address');
     const address = formatAddress(target);
-    const own = (await client.listIdentities()).find((row) => row.address === address);
+    const own = (await ownIdentities(client, deps)).find((row) => row.address === address);
     if (!own) throw new HttpError(404, 'no such agent on this computer');
     const { id, name } = await client.renameAgent({ id: own.id, newName: str(body, 'name') });
     return { id, name };

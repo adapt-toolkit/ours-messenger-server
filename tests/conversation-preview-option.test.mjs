@@ -3,7 +3,7 @@ import { aid } from './fixtures/agents.mjs';
 import { createServer } from 'node:http';
 import { serveApi } from '../src/api.ts';
 
-// A display name that differs from the identity name: preview omission must never change resolution.
+// Preview omission must never change which contact is read.
 const a = 'A'.repeat(64), b = 'B'.repeat(64);
 const calls = [];
 let failure;
@@ -29,7 +29,7 @@ const client = {
 const deps = { runtime: { client }, config: {} };
 const server = createServer((req, res) => void serveApi(req, res, deps));
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-const base = `http://127.0.0.1:${server.address().port}/api/conversations/Bob/page`;
+const base = `http://127.0.0.1:${server.address().port}/api/conversations/${encodeURIComponent(`${aid('alice')}@${a}`)}/page`;
 async function read(query) {
   calls.length = 0;
   const response = await fetch(base + query);
@@ -50,7 +50,7 @@ try {
     'passive page rows, whole-dialog counts, receipts and cursor remain unchanged');
   assert.deepEqual(calls, [['contacts'],
     ['history', { peer_cid: a, peer_agent_id: aid('alice'), before_seq: 100, limit: 50 }], ['summary', { peer_cid: a, peer_agent_id: aid('alice') }]],
-    'only the extra newest-row read disappears; the legacy alias still resolves A');
+    'only the extra newest-row read disappears; the address still selects A');
   const initial = await read('?limit=50&preview=none');
   assert.equal(initial.status, 200);
   assert.equal(initial.value.preview, '');

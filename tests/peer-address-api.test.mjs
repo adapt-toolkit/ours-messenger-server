@@ -1,4 +1,4 @@
-// Messenger's address-keyed API against a stub SDK client: peers are `name@<principal CID>`, two
+// Messenger's address-keyed API against a stub SDK client: peers are `<agent ID>@<principal CID>`, two
 // contacts in one peer principal stay separate, and the hierarchy/workspace-proof routes are gone.
 import assert from 'node:assert/strict';
 import { aid } from './fixtures/agents.mjs';
@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { serveApi } from '../src/api.ts';
 import { readHumanProfile } from '../src/workspace-profile.ts';
 
-const B = 'B'.repeat(64), SELF = 'A'.repeat(64);
+const B = 'B'.repeat(64), SELF = 'A'.repeat(64), SECOND = 'E'.repeat(64);
 const dir = mkdtempSync(join(tmpdir(), 'messenger-address-'));
 const calls = [];
 const contacts = [
@@ -22,7 +22,14 @@ const incoming = [
 ];
 const client = {
   currentIdentity: async () => ({ id: aid('messenger'), name: 'messenger', principalCid: SELF, address: `${aid('messenger')}@${SELF}`, type: 'application', temporary: false }),
-  listIdentities: async () => [{ id: aid('worker'), name: 'worker', type: 'agent', principalCid: SELF, address: `${aid('worker')}@${SELF}` }],
+  // The daemon also hosts a second principal, which is not the person using this Messenger.
+  listIdentities: async () => [[aid('worker'), 'worker', SELF], [aid('stranger'), 'stranger', SECOND]]
+    .map(([id, name, principalCid]) => ({ id, name, type: 'agent', principalCid, address: `${id}@${principalCid}` })),
+  sendMessage: async (args) => { calls.push(['sendMessage', args]); return { sent: true, wireId: 'w-1' }; },
+  sendFile: async (args) => { calls.push(['sendFile', args]); return { sent: true, wireId: 'w-2' }; },
+  removeContact: async (args) => { calls.push(['removeContact', args]); return { removed: true }; },
+  renameContact: async (args) => { calls.push(['renameContact', args]); return { name: args.name }; },
+  addContact: async (args) => { calls.push(['addContact', args]); return { confirmed: false }; },
   renameAgent: async ({ id, newName }) => { calls.push(['renameAgent', { id, newName }]); return { id, name: newName, previousName: 'worker' }; },
   listContacts: async () => ({ contacts, origins: {} }),
   listHistory: async (q) => { calls.push(['listHistory', q]); return { items: [], next_cursor: null }; },
@@ -32,7 +39,7 @@ const client = {
   getMessages: async ({ wire_ids }) => { calls.push(['getMessages', wire_ids]); return { messages: wire_ids.map(wire_id => ({ wire_id })) }; },
 };
 const deps = { runtime: { client }, config: { stateDir: dir, publicOrigin: 'http://localhost', identity: 'messenger' },
-  identityCid: SELF, identityKey: `${aid('messenger')}@${SELF}` };
+  identityCid: SELF, identityKey: `${aid('messenger')}@${SELF}`, retireContactNotifications() {} };
 const http = createServer((req, res) => void serveApi(req, res, deps));
 await new Promise(resolve => http.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${http.address().port}/api/`;
@@ -61,18 +68,36 @@ try {
   assert.equal(read.marked, 1);
   assert.deepEqual(calls, [['getMessages', ['w-bot']]]);
 
-  // A bare CID is refused. An address or a display name identifies one contact.
-  assert.equal((await get(`conversations/${B}/page`)).status, 404);
+  // Only an address identifies a contact. The bot is deliberately named like the planner's address.
+  const planner = contacts[0].address, bot = contacts[1].address;
+  contacts[1].name = planner;
   calls.length = 0;
-  assert.equal((await get(`conversations/${encodeURIComponent('Support bot')}/page`)).status, 200);
-  assert.ok(calls.every(([, q]) => q.peer_agent_id === aid('bot')));
-  assert.equal((await get(`conversations/${encodeURIComponent(`${aid('planner')}@${B}`)}/page`)).status, 200);
+  assert.equal((await get(`conversations/${encodeURIComponent(planner)}/page`)).status, 200);
+  assert.ok(calls.length && calls.every(([, q]) => q.peer_agent_id === aid('planner')));
+  for (const [path, body, operation] of [
+    ['messages/send', { text: 'x' }, 'sendMessage'],
+    ['messages/send-file', { data_base64: 'QQ==', filename: 'a.txt' }, 'sendFile'],
+    ['contacts/rename', { name: 'New' }, 'renameContact'],
+    ['contacts/remove', {}, 'removeContact'],
+  ]) for (const address of [planner, bot]) {
+    calls.length = 0;
+    const answer = await post(path, { ...body, contact: address });
+    assert.equal(answer.status, 200, `${path}: ${await answer.text()}`);
+    assert.deepEqual(calls.map(([name, args]) => [name, args.address, 'contact' in args]), [[operation, address, false]]);
+  }
+  // A name, a bare CID and an agent ID select nobody.
+  contacts[1].name = 'Support bot';
+  calls.length = 0;
+  for (const contact of ['Support bot', B, aid('bot'), ` ${bot}x`]) {
+    assert.equal((await get(`conversations/${encodeURIComponent(contact)}/page`)).status, 400, contact);
+    assert.equal((await post('messages/send', { contact, text: 'x' })).status, 400, contact);
+    assert.equal((await post('contacts/remove', { contact })).status, 400, contact);
+  }
+  assert.deepEqual(calls, []);
 
-  // A name several contacts have never picks one of them; the address still does.
-  contacts.push({ ...contacts[1], agentId: aid('second bot'), address: `${aid('second bot')}@${B}` });
-  assert.equal((await get(`conversations/${encodeURIComponent('Support bot')}/page`)).status, 409);
-  assert.equal((await get(`conversations/${encodeURIComponent(contacts[2].address)}/page`)).status, 200);
-  contacts.pop();
+  // Accepting an invite waits for the inviter, so the page can tell a claim from a confirmed name.
+  assert.deepEqual(await (await post('contacts/add', { invite: 'x' })).json(), { confirmed: false });
+  assert.ok(calls[0][1].wait_ms > 0);
 
   // An own agent is renamed by its address; a name or somebody else's address renames nothing.
   calls.length = 0;
@@ -82,6 +107,9 @@ try {
   assert.deepEqual(calls, [['renameAgent', { id: aid('worker'), newName: 'worker @ home' }]]);
   assert.equal((await post('identities/rename', { address: 'worker', name: 'x' })).status, 400);
   assert.equal((await post('identities/rename', { address: contacts[0].address, name: 'x' })).status, 404);
+  // Agents of another principal on this computer are neither listed as own nor renamed.
+  assert.deepEqual((await (await get('identities')).json()).map(row => row.name), ['worker']);
+  assert.equal((await post('identities/rename', { address: `${aid('stranger')}@${SECOND}`, name: 'x' })).status, 404);
   assert.equal(calls.length, 1);
 
   // A CID-only peer route is gone; malformed addresses are refused.

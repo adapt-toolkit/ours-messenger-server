@@ -32,9 +32,9 @@ const remove=async contact=>{const res=await fetch(`http://127.0.0.1:${api.addre
 const entries=()=>JSON.parse(readFileSync(join(dir,`notification-outbox-${createHash('sha256').update('USER').digest('hex')}.json`),'utf8')).entries;
 const admit=(id)=>producer.admit({event:'message_received',sender_id:P,sender_agent_id:id==='kept'||id==='retryable'?aid('bob'):aid('alice'),wire_id:id});
 try{
- failRemove=true;assert.equal(await remove('alice'),500);assert.deepEqual(deliveries,[]);assert.equal(contacts.length,2);
+ failRemove=true;assert.equal(await remove(REMOVED),500);assert.deepEqual(deliveries,[]);assert.equal(contacts.length,2);
  failRemove=false;holdSend=true;const started=new Promise(r=>sent=r);admit('inflight');const running=producer.outbox.drain();await started;
- admit('queued');admit('kept');assert.equal(await remove('alice'),200);
+ admit('queued');admit('kept');assert.equal(await remove(REMOVED),200);
  assert.ok(entries().some(row=>row.operation==='delete-target'));
  // Work queued for another identity of the same principal remains.
  releaseSend();await running;holdSend=false;await producer.outbox.drain();

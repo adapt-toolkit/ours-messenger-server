@@ -129,7 +129,7 @@ harmless because only unread-to-read transitions produce receipt wire IDs.
 Passive `GET /api/conversations/:contact/page` callers that do not display a chat-list
 preview may pass `preview=none`. The response keeps `preview: ''` and all rows, counts,
 receipts and cursors; older pages avoid the extra newest-message lookup. Omit the option
-for the existing latest-message preview. `:contact` is a contact name or an address.
+for the existing latest-message preview. `:contact`, like `contact` in request bodies, is always an address; a contact name is refused.
 This opt-in applies to unbound REST pages; resource-bound reads keep their descriptor shape.
 
 Each contact has separate fields: contact name (`name`), the agent name from the

@@ -29,12 +29,6 @@ export function contactPeer(row: Pick<ContactRow, 'principalCid' | 'agentId'>): 
   return peer(row.principalCid, row.agentId);
 }
 
-/** The SDK selector for a browser `contact`: a full address, or else a contact name. */
-export function contactSelector(contact: string): { address: string } | { contact: string } {
-  const address = parseAddress(contact);
-  return address ? { address: formatAddress(address) } : { contact };
-}
-
 /** A history/file row's peer. */
 export function historyPeer(row: { readonly peer: { readonly id: string }; readonly peer_agent_id?: string }): PeerAddress | null {
   return peer(row.peer.id, row.peer_agent_id);

@@ -101,12 +101,13 @@ assert.equal(loadConfig({
   OURS_MESSENGER_PUBLIC_ORIGIN: PUBLIC_ORIGIN,
 }).publicOrigin, PUBLIC_ORIGIN);
 
+const PEER = `${aid('Peer')}@${'D'.repeat(64)}`;
 // Every mutation is gated before body iteration and handler invocation.
 let sends = 0;
 const sendDeps = makeDeps({ sendMessage: async () => { sends++; return { sent: true, wireId: 'WIRE-SECURITY-1' }; } });
 const good = await call(sendDeps, {
   method: 'POST', url: '/api/messages/send', headers: mutationHeaders,
-  body: JSON.stringify({ contact: 'Peer', text: 'hello' }),
+  body: JSON.stringify({ contact: PEER, text: 'hello' }),
 });
 assert.equal(good.status, 200);
 assert.equal(sends, 1);
@@ -127,7 +128,7 @@ const rejected = [
 for (const [name, headers, rawHeaders, status] of rejected) {
   const result = await call(sendDeps, {
     method: 'POST', url: '/api/messages/send', headers, rawHeaders,
-    body: JSON.stringify({ contact: 'Peer', text: `must not run: ${name}` }),
+    body: JSON.stringify({ contact: PEER, text: `must not run: ${name}` }),
   });
   assert.equal(result.status, status, name);
   assert.equal(result.request.bodyRead, false, `${name} rejected before reading body`);
@@ -156,7 +157,7 @@ console.error = (...args) => captured.push(args.join(' '));
 try {
   const pathAttempt = await call(fileDeps, {
     method: 'POST', url: '/api/messages/send-file', headers: mutationHeaders,
-    body: JSON.stringify({ contact: 'Peer', path: SENTINEL_PATH, data_base64: 'QQ==' }),
+    body: JSON.stringify({ contact: PEER, path: SENTINEL_PATH, data_base64: 'QQ==' }),
   });
   assert.equal(pathAttempt.status, 400);
   assert.equal(fileCalls.length, 0);
@@ -166,7 +167,7 @@ try {
   const boundary = Buffer.alloc(MAX_INLINE_FILE_BYTES).toString('base64');
   const allowed = await call(fileDeps, {
     method: 'POST', url: '/api/messages/send-file', headers: mutationHeaders,
-    body: JSON.stringify({ contact: 'Peer', data_base64: boundary, filename: 'boundary.bin' }),
+    body: JSON.stringify({ contact: PEER, data_base64: boundary, filename: 'boundary.bin' }),
   });
   assert.equal(allowed.status, 200, allowed.wire);
   assert.equal(fileCalls.length, 1);
@@ -175,7 +176,7 @@ try {
   const oversized = Buffer.alloc(MAX_INLINE_FILE_BYTES + 1).toString('base64');
   const denied = await call(fileDeps, {
     method: 'POST', url: '/api/messages/send-file', headers: mutationHeaders,
-    body: JSON.stringify({ contact: 'Peer', data_base64: oversized, filename: 'too-big.bin' }),
+    body: JSON.stringify({ contact: PEER, data_base64: oversized, filename: 'too-big.bin' }),
   });
   assert.equal(denied.status, 413);
   assert.equal(fileCalls.length, 1, 'oversized decoded bytes fail before the SDK');
@@ -262,7 +263,7 @@ let internal;
 try {
   internal = await call(makeDeps({ sendMessage: async () => { throw new Error(HEALTH_SECRET); } }), {
     method: 'POST', url: '/api/messages/send', headers: mutationHeaders,
-    body: JSON.stringify({ contact: 'Peer', text: 'hello' }),
+    body: JSON.stringify({ contact: PEER, text: 'hello' }),
   });
 } finally {
   console.warn = originalWarn;

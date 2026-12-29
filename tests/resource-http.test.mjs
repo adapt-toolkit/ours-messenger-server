@@ -35,6 +35,7 @@ const client = {
   return { principalCid: identityCid, name: `Name${position}`, bio: 'Bio' };
  },
 };
+const PEER = `${aid('peer')}@${'D'.repeat(64)}`;
 const deps = { runtime: { client }, config: { stateDir, publicOrigin: 'http://localhost', identity: 'bound' }, identityCid, identityKey: `${aid('bound')}@${identityCid}`, events: new MessengerEventBus() };
 let controlEntered, controlClosed, heldControlBinding;
 const server = createServer((req,res) => {
@@ -112,14 +113,14 @@ try {
  assert.equal(remove.status,200);
  assert.equal((await fetch(base+'/api/identity',{headers:binding})).status,409);
  const messages = { connectionId, viewId: 'messages', subscriptionEpoch: 1,
-  descriptor: { viewId: 'messages', resource: 'messages', entityId: 'peer', window: { limit: 50, retainedPages: 1 } } };
+  descriptor: { viewId: 'messages', resource: 'messages', entityId: PEER, window: { limit: 50, retainedPages: 1 } } };
  const messagesControl = await fetch(base+'/api/resource-subscriptions', {method:'POST',headers,body:JSON.stringify(messages)});
  assert.equal(messagesControl.status,200);
  const messagesBaseline = await messagesControl.json();
  const messagesBinding = { 'X-Resource-Connection':connectionId, 'X-Resource-View':'messages',
   'X-Resource-Epoch':'1', 'X-Resource-Baseline':messagesBaseline.baselineId };
- assert.equal((await fetch(base+'/api/conversations/peer/page?limit=50', {headers:messagesBinding})).status,200);
- assert.equal((await fetch(base+'/api/conversations/peer/page?limit=50&preview=none', {headers:messagesBinding})).status,409,
+ assert.equal((await fetch(base+`/api/conversations/${encodeURIComponent(PEER)}/page?limit=50`, {headers:messagesBinding})).status,200);
+ assert.equal((await fetch(base+`/api/conversations/${encodeURIComponent(PEER)}/page?limit=50&preview=none`, {headers:messagesBinding})).status,409,
   'unbound preview opt-in must not loosen the resource descriptor contract');
  await fetch(base+'/api/resource-subscriptions', {method:'DELETE',headers,body:JSON.stringify({connectionId,viewId:'messages',subscriptionEpoch:1})});
  // Strict descriptors bind only to strict paths, and legacy views cannot impersonate them.
