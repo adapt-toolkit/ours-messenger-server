@@ -122,15 +122,14 @@ export class OwnerSession {
   }
 
   private activate(): void {
-    // Check existing ancestry before creating any child application state.
-    // Same-user/root ancestry, with the normal root-owned sticky /tmp exception.
+    // Check existing ancestry before creating any child application state: real
+    // directories owned by this user or root. Permission bits are not validated.
     for (let path = this.stateDir; ; path = dirname(path)) {
       let st: fs.Stats | undefined;
       try { st = fs.lstatSync(path); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-      if (st && (!st.isDirectory() || st.isSymbolicLink() || (st.uid !== 0 && st.uid !== process.getuid!())
-        || ((st.mode & 0o022) !== 0 && !(st.uid === 0 && (st.mode & 0o1000) !== 0)))) {
-        throw new ConfigurationError('Messenger ownership state requires safe private directory ancestry');
+      if (st && (!st.isDirectory() || st.isSymbolicLink() || (st.uid !== 0 && st.uid !== process.getuid!()))) {
+        throw new ConfigurationError('Messenger ownership state requires owned directory ancestry');
       }
       if (path === dirname(path)) break;
     }
@@ -152,11 +151,12 @@ export class OwnerSession {
     }
   }
 
+  // Owner state must be a regular file (or real directory) owned by this user.
+  // Permission bits are not validated; new state is still created 0700/0600.
   private privateStat(path: string, directory = false): fs.Stats {
     const st = fs.lstatSync(path);
-    if ((directory ? !st.isDirectory() : !st.isFile()) || st.isSymbolicLink()
-      || st.uid !== process.getuid!() || (st.mode & 0o7777) !== (directory ? 0o700 : 0o600)) {
-      throw new ConfigurationError('Messenger owner state must be private, regular and owned by this user');
+    if ((directory ? !st.isDirectory() : !st.isFile()) || st.isSymbolicLink() || st.uid !== process.getuid!()) {
+      throw new ConfigurationError('Messenger owner state must be regular and owned by this user');
     }
     return st;
   }

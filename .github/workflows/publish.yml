@@ -102,6 +102,8 @@ jobs:
       - run: npm ci
       - name: Compute ephemeral nightly version
         run: bash .github/workflows/scripts/bump-nightly.sh
+        env:
+          NIGHTLY_BASE_MAJOR: "3"
       - run: npm run build
       - name: Publish guarded nightly
         run: bash .github/workflows/scripts/publish-nightly.sh

@@ -1,7 +1,7 @@
 import type { OursClient } from '@ours.network/sdk';
 import type { PushAdmission, PushEvent, PushJob, PushKind, PushStore } from './push.js';
 import { reportFailure } from './security.js';
-import { contactId } from './notification-outbox.js';
+import { formatAddress, historyPeer, notificationPeer, parseAddress, samePeer } from './peer-address.js';
 // @ts-ignore -- shared pure-JS core, typed by its sibling .d.mts at this seam.
 import { contactDisplayName, contactMessagePreview } from '../shared/roomMessageCore.mjs';
 
@@ -48,36 +48,44 @@ export async function projectPushEvent(
   client: PushDeliveryOptions['client'],
   job: PushJob,
 ): Promise<PushEvent> {
-  if (!contactId(job.contactId) || !bounded(job.wireId, 1024) || /[\x00-\x1f\x7f]/.test(job.wireId))
+  const expected = parseAddress(job.contactId);
+  if (!expected || !bounded(job.wireId, 1024) || /[\x00-\x1f\x7f]/.test(job.wireId))
     throw new Error('invalid push destination');
-  const target = { kind: 'contact' as const, contactId: job.contactId };
   const anchor = { kind: 'messenger-message' as const, wireId: job.wireId };
+  const destination = (row: Parameters<typeof historyPeer>[0]) => {
+    if (!samePeer(historyPeer(row), expected)) throw new Error('canonical projection is not ready');
+    return formatAddress(expected);
+  };
   if (job.kind === 'message') {
     if (!client.getHistoryItem) throw new Error('message projection is unavailable');
     const message = await client.getHistoryItem({ wire_id: job.wireId });
-    if (!message || message.direction !== 'in' || message.peer.id !== job.contactId) {
+    if (!message || message.direction !== 'in') {
       throw new Error('canonical message projection is not ready');
     }
+    const contact = destination(message);
+    const target = { kind: 'contact' as const, contactId: contact };
     const announcedSender = job.senderName ?? message.peer.name ?? 'New message';
     return {
       v: 1, kind: 'message', title: contactDisplayName(announcedSender) as string,
       body: contactMessagePreview(announcedSender, message.text) as string,
-      contact_id: job.contactId, wire_id: job.wireId, target, anchor,
+      contact_id: contact, wire_id: job.wireId, target, anchor,
     };
   }
 
   if (!client.getFileInfo) throw new Error('file projection is unavailable');
   const file = await client.getFileInfo({ wire_id: job.wireId });
-  if (!file || file.direction !== 'in' || file.peer.id !== job.contactId) {
+  if (!file || file.direction !== 'in') {
     throw new Error('canonical file projection is not ready');
   }
+  const contact = destination(file);
+  const target = { kind: 'contact' as const, contactId: contact };
   const kind: PushKind = file.kind === 'voice_message'
     ? 'voice' : file.mime.toLowerCase().startsWith('image/') ? 'photo' : 'file';
   const label = kind === 'voice' ? 'Voice message' : kind === 'photo' ? 'Photo' : 'File';
   return {
     v: 1, kind, title: contactDisplayName(file.from.name || job.senderName || label) as string,
     body: `${label}: ${file.filename}`,
-    contact_id: job.contactId, wire_id: job.wireId, target, anchor,
+    contact_id: contact, wire_id: job.wireId, target, anchor,
   };
 }
 
@@ -123,13 +131,14 @@ export class PushDeliveryQueue {
   }
 
   admit(record: Record<string, unknown>, notificationPageNextIndex?: number): PushAdmission {
-    if (!contactId(record.sender_id) || !bounded(record.wire_id, 1_024) || /[\x00-\x1f\x7f]/.test(record.wire_id)) return { status: 'no_targets' };
+    const peer = notificationPeer(record);
+    if (!peer || !bounded(record.wire_id, 1_024) || /[\x00-\x1f\x7f]/.test(record.wire_id)) return { status: 'no_targets' };
     const kind = notificationKind(record);
     if (!kind || !this.store.hasBindings()) return { status: 'no_targets' };
     const admission = this.store.admitJob({
       wireId: record.wire_id,
       kind,
-      contactId: record.sender_id,
+      contactId: formatAddress(peer),
       senderName: bounded(record.sender_name, 512) ? record.sender_name : undefined,
     }, this.now(), notificationPageNextIndex);
     if (admission.status === 'saturated') {

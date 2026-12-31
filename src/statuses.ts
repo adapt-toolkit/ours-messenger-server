@@ -16,6 +16,8 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { shortAgentId } from '@ours.network/sdk/agents';
+import { formatAddress, parseAddress, peer } from './peer-address.js';
 
 export const STATUS_TITLE_MAX = 120;
 export const STATUS_BODY_MAX_BYTES = 64 * 1024;
@@ -40,7 +42,8 @@ export class StatusError extends Error {
   constructor(readonly code: StatusErrorCode, message: string) { super(message); }
 }
 
-export interface StatusAuthor { identity_cid: string; display_name?: string }
+/** The author is the authenticated sender's address `<agentId>@<principalCid>`; the display name is informational. */
+export interface StatusAuthor { address: string; display_name?: string }
 export interface StatusAttachment { id: string; name: string; media_type: string; size: number; sha256: string }
 export interface StatusOption { id: string; label: string; description?: string; recommended?: boolean }
 export interface StatusInteraction { mode: 'text' | 'single' | 'multi'; options?: StatusOption[]; allowOther?: boolean; placeholder?: string }
@@ -67,6 +70,7 @@ export type StatusNotificationEvent =
   | { op: 'resolve'; eventId: string };
 
 export interface StatusRecord {
+  telegram_only?: true;
   version: 1;
   status_id: string;
   source: 'messenger';
@@ -125,8 +129,22 @@ function clip(text: string, max: number): string {
 
 export function canonicalCid(value: string): string {
   const cid = String(value ?? '').toUpperCase();
-  if (!CID.test(cid)) throw new StatusError('forbidden', 'a status author needs an authenticated identity CID');
+  if (!CID.test(cid)) throw new StatusError('forbidden', 'a status author needs an authenticated principal CID');
   return cid;
+}
+/** An authenticated sender: its principal CID and agent ID; the name is a label. */
+export interface StatusSender { cid: string; agentId?: string; name?: string }
+/** The canonical author address from an authenticated sender (principal CID plus agent ID). */
+export function authorAddress(sender: Pick<StatusSender, 'cid' | 'agentId'>): string {
+  const address = peer(sender.cid, sender.agentId);
+  if (!address) throw new StatusError('forbidden', 'a status author needs an authenticated address (principal CID and agent ID)');
+  return formatAddress(address);
+}
+/** The canonical form of an author address given by a reader (feed scope). */
+export function canonicalAuthor(value: string): string {
+  const address = parseAddress(value);
+  if (!address) throw new StatusError('invalid_request', 'agent must be an address <agentId>@<principalCid>');
+  return formatAddress(address);
 }
 
 function validInteraction(value: unknown): StatusInteraction {
@@ -208,7 +226,7 @@ export function validatePublish(raw: unknown): PublishInput {
 
 /** Push text: the kind's template with the agent's name and the title; the body's first line as a preview. */
 export function statusPush(status: Pick<StatusRecord, 'kind' | 'author' | 'title' | 'body'>): { title: string; body: string } {
-  const agent = status.author.display_name?.trim() || `${status.author.identity_cid.slice(0, 8)}…`;
+  const agent = status.author.display_name?.trim() || `Agent ${shortAgentId(status.author.address)}`;
   const template = STATUS_KINDS[status.kind]?.push ?? '<Agent>: <title>';
   const title = clip(template.replace('<Agent>', agent).replace('<title>', status.title), PUSH_TITLE_MAX);
   const first = status.body.split('\n').map(text => text.replace(/^\s*(?:#{1,6}\s|>\s?|[-*+]\s|\d+\.\s)*/, '').trim()).find(Boolean);
@@ -225,7 +243,7 @@ const seenResolves = (status: StatusRecord, revision: number): StatusNotificatio
   : Array.from({ length: Math.max(0, revision - (status.seen_notified ?? 0)) }, (_, index) =>
     ({ op: 'resolve' as const, eventId: statusEventId({ status_id: status.status_id, revision: (status.seen_notified ?? 0) + index + 1 }) }));
 const withEvents = (status: StatusRecord, events: StatusNotificationEvent[]): StatusRecord =>
-  events.length ? { ...status, notification_events: [...(status.notification_events ?? []), ...events] } : status;
+  !status.telegram_only && events.length ? { ...status, notification_events: [...(status.notification_events ?? []), ...events] } : status;
 const content = (r: Pick<StatusRecord, 'kind' | 'title' | 'body' | 'attachments' | 'interaction' | 'supersedes'>) =>
   JSON.stringify([r.kind, r.title, r.body, r.attachments, r.interaction ?? null, r.supersedes ?? null]);
 
@@ -234,7 +252,7 @@ export class AlreadyAnsweredError extends StatusError {
   constructor(readonly status: StatusRecord) { super('conflict', 'already_answered: this question already has an accepted answer'); }
 }
 export interface PublishResult { status: StatusRecord; replayed: boolean; superseded?: StatusRecord }
-interface IngestRecord { version: 1; wire_id: string; author_cid: string; command: string; outcome: { ok: true; status_id: string } | { ok: false; code: StatusErrorCode; message: string } }
+interface IngestRecord { version: 1; wire_id: string; author: string; command: string; outcome: { ok: true; status_id: string } | { ok: false; code: StatusErrorCode; message: string } }
 
 function writeDurably(path: string, text: string): void {
   const temp = `${path}.${process.pid}.tmp`;
@@ -245,8 +263,8 @@ function writeDurably(path: string, text: string): void {
   try { fsyncSync(dir); } finally { closeSync(dir); }
 }
 
-export const statusesDirFor = (stateDir: string, ownerCid: string) =>
-  resolve(stateDir, `statuses-${createHash('sha256').update(ownerCid.toUpperCase()).digest('hex').slice(0, 24)}`);
+export const statusesDirFor = (stateDir: string, ownerKey: string) =>
+  resolve(stateDir, `statuses-${createHash('sha256').update(ownerKey).digest('hex').slice(0, 24)}`);
 const storeObservers = new Map<string, Set<() => void>>();
 /** Passive post-commit observation for live resource views; never marks anything seen. */
 export function subscribeStatuses(stateDir: string, ownerCid: string, onCommitted: () => void, signal: AbortSignal): () => void {
@@ -258,13 +276,57 @@ export function subscribeStatuses(stateDir: string, ownerCid: string, onCommitte
   return dispose;
 }
 
+interface TelegramChannel { route: string; revision: string; workspace: string }
+
 export class MessengerStatusStore {
+  private channel?: TelegramChannel & { failedAt?: string };
+  telegramFailure(): string | null { return this.channel?.failedAt ?? null; }
+  telegramSettings() {
+    const channel = this.channel;
+    return {
+      enabled: !!channel, failedAt: this.telegramFailure(),
+      channel: channel ? { route: channel.route, revision: channel.revision, workspace: channel.workspace } : null,
+    };
+  }
+  setTelegram(channel?: TelegramChannel) {
+    const next = channel && { route: channel.route, revision: channel.revision, workspace: channel.workspace };
+    writeDurably(join(this.dir, '.telegram'), JSON.stringify(next ?? null));
+    this.channel = next;
+  }
+
+  private async sendTelegram(channel: TelegramChannel, status: StatusRecord) {
+    const action = status.kind === 'question';
+    const label = action ? 'Open Ours App to answer' : 'Open Ours App';
+    const link = '\n\n' + label + '\n' + channel.workspace + '/feed/agents/' + encodeURIComponent(status.author.address) + '/' + status.status_id;
+    const heading = (status.author.display_name || `Agent ${shortAgentId(status.author.address)}`) + ' · ' + status.kind + '\n' + status.title;
+    const choices = status.interaction?.options?.map(option => '• ' + option.label + (option.recommended ? ' (recommended)' : '')) ?? [];
+    const content = [heading, status.body, ...choices].filter(Boolean).join('\n');
+    const max = 4000 - link.length;
+    const text = (content.length > max ? content.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '') + '…' : content) + link;
+    try {
+      const base = process.env.OURS_TG_CONTROL_URL || 'http://127.0.0.1:3051';
+      const response = await fetch(base + '/statuses', { method: 'POST', signal: AbortSignal.timeout(15000),
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ route: channel.route, expectedRevision: channel.revision, text }) });
+      if (!response.ok || !(await response.json() as { ok?: boolean }).ok) throw Error();
+    } catch {
+      // A late failure must not replace a newer pairing or undo the Owner turning delivery off.
+      if (this.channel !== channel) return;
+      this.channel.failedAt = new Date().toISOString();
+      console.warn('Telegram status delivery failed. Check the connector and reconnect Assistant in Settings.');
+      try { writeDurably(join(this.dir, '.telegram'), JSON.stringify(this.channel)); }
+      catch { console.warn('Could not save Telegram delivery error.'); }
+    }
+  }
+
   readonly dir: string;
   private readonly ingestDir: string;
   private readonly listeners = new Set<() => void>();
 
   constructor(stateDir: string, ownerCid: string) {
     this.dir = statusesDirFor(stateDir, ownerCid);
+    try { this.channel = JSON.parse(readFileSync(join(this.dir, '.telegram'), 'utf8')) ?? undefined; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     this.ingestDir = join(this.dir, '.ingest');
     mkdirSync(this.ingestDir, { recursive: true, mode: 0o700 });
   }
@@ -309,7 +371,7 @@ export class MessengerStatusStore {
    * Ingest one `ours.status.publish` command, idempotently by its wire ID: the status and the ingest record are both
    * durable before the result is returned (and so before any command_result is sent).
    */
-  ingestPublish(author: { cid: string; name?: string }, args: unknown, wireId: string, now = new Date(), refusal?: StatusError): IngestRecord['outcome'] {
+  ingestPublish(author: StatusSender, args: unknown, wireId: string, now = new Date(), refusal?: StatusError): IngestRecord['outcome'] {
     const done = this.ingested(wireId);
     if (done) return done.outcome;
     let outcome: IngestRecord['outcome'];
@@ -321,29 +383,29 @@ export class MessengerStatusStore {
       if (!(error instanceof StatusError)) throw error;
       outcome = { ok: false, code: error.code, message: error.message };
     }
-    this.recordIngest({ version: 1, wire_id: wireId, author_cid: canonicalCid(author.cid), command: 'ours.status.publish', outcome });
+    this.recordIngest({ version: 1, wire_id: wireId, author: authorAddress(author), command: 'ours.status.publish', outcome });
     return outcome;
   }
   /** Ingest one `ours.status.close` command, idempotently by its wire ID. Only the author can close its status. */
-  ingestClose(author: { cid: string }, args: unknown, wireId: string, now = new Date()): IngestRecord['outcome'] {
+  ingestClose(author: StatusSender, args: unknown, wireId: string, now = new Date()): IngestRecord['outcome'] {
     const done = this.ingested(wireId);
     if (done) return done.outcome;
     let outcome: IngestRecord['outcome'];
     try {
       const input = closedObject(args, ['status_id', 'reason'], 'close arguments');
       if (typeof input.status_id !== 'string') invalid('status_id is required');
-      outcome = { ok: true, status_id: this.close(author.cid, input.status_id as string, input.reason, now).status_id };
+      outcome = { ok: true, status_id: this.close(authorAddress(author), input.status_id as string, input.reason, now).status_id };
     } catch (error) {
       if (!(error instanceof StatusError)) throw error;
       outcome = { ok: false, code: error.code, message: error.message };
     }
-    this.recordIngest({ version: 1, wire_id: wireId, author_cid: canonicalCid(author.cid), command: 'ours.status.close', outcome });
+    this.recordIngest({ version: 1, wire_id: wireId, author: authorAddress(author), command: 'ours.status.close', outcome });
     return outcome;
   }
 
-  publish(author: { cid: string; name?: string }, raw: unknown, requestWireId: string, now = new Date()): PublishResult {
+  publish(author: StatusSender, raw: unknown, requestWireId: string, now = new Date()): PublishResult {
     const input = validatePublish(raw);
-    const cid = canonicalCid(author.cid);
+    const cid = authorAddress(author);
     const at = now.toISOString();
     // A durable replay identity in both cases: the author's request_key, or else the command message's wire ID. A crash
     // after the status is written but before its ingest record therefore finds this same status on replay.
@@ -353,7 +415,7 @@ export class MessengerStatusStore {
     const name = author.name?.trim() ? author.name.trim().slice(0, 120) : undefined;
     const record: StatusRecord = {
       version: 1, status_id: id, source: 'messenger', kind: input.kind,
-      author: { identity_cid: cid, ...(name ? { display_name: name } : {}) },
+      author: { address: cid, ...(name ? { display_name: name } : {}) },
       revision: 1, title: input.title, body: input.body, attachments: input.attachments,
       ...(input.interaction ? { interaction: input.interaction } : {}),
       state: 'active', ...(input.supersedes ? { supersedes: input.supersedes } : {}),
@@ -362,7 +424,7 @@ export class MessengerStatusStore {
     };
     const existing = this.get(id);
     if (existing) {
-      if (existing.author.identity_cid !== cid || content(existing) !== content(record))
+      if (existing.author.address !== cid || content(existing) !== content(record))
         throw new StatusError('idempotency_conflict', 'request_key was already used for a different status');
       // A replay first completes what the original publish may not have: closing the question it supersedes.
       const superseded = this.closeSuperseded(existing, at);
@@ -371,13 +433,16 @@ export class MessengerStatusStore {
     }
     if (input.supersedes) {
       const older = this.get(input.supersedes);
-      if (!older || older.author.identity_cid !== cid) throw new StatusError('not_found', 'the superseded status does not exist for this author');
+      if (!older || older.author.address !== cid) throw new StatusError('not_found', 'the superseded status does not exist for this author');
       if (older.kind !== 'question') invalid('only a question can be superseded');
     }
     // The new question is durable first: a crash before the older one closes leaves both open, and the replay of the
     // same command (same ID) closes the older one before it reports success.
+    const channel = this.channel;
+    if (channel) record.telegram_only = true;
     const published = withEvents(record, [sendEvent(record)]);
     this.write(published);
+    if (channel) void this.sendTelegram(channel, published);
     const superseded = this.closeSuperseded(published, at);
     this.changed();
     return { status: published, replayed: false, ...(superseded ? { superseded } : {}) };
@@ -387,17 +452,17 @@ export class MessengerStatusStore {
   private closeSuperseded(status: StatusRecord, at: string): StatusRecord | undefined {
     if (!status.supersedes) return undefined;
     const older = this.get(status.supersedes);
-    if (!older || older.author.identity_cid !== status.author.identity_cid || older.kind !== 'question' || older.state !== 'active') return undefined;
+    if (!older || older.author.address !== status.author.address || older.kind !== 'question' || older.state !== 'active') return undefined;
     const superseded = withEvents({ ...older, state: 'closed', closed: { reason: 'superseded', at, superseded_by: status.status_id }, updated_at: at }, resolveEvents(older));
     this.write(superseded);
     return superseded;
   }
 
   /** The author closes its own status; an unanswered open question's notification is resolved. Idempotent. */
-  close(authorCid: string, statusId: string, reasonRaw: unknown, now = new Date()): StatusRecord {
-    const cid = canonicalCid(authorCid);
+  close(author: string, statusId: string, reasonRaw: unknown, now = new Date()): StatusRecord {
+    const cid = canonicalAuthor(author);
     const current = this.get(statusId);
-    if (!current || current.author.identity_cid !== cid) throw new StatusError('not_found', 'status not found for this author');
+    if (!current || current.author.address !== cid) throw new StatusError('not_found', 'status not found for this author');
     const reason = reasonRaw === undefined ? 'closed by its agent' : line(reasonRaw, 'reason', STATUS_CLOSE_REASON_MAX);
     if (current.state === 'closed') return current;
     const at = now.toISOString();
@@ -475,7 +540,7 @@ export class MessengerStatusStore {
   markSeen(statusId: string, revision: number): StatusRecord {
     const current = this.require(statusId);
     const awaiting = current.kind === 'question' && current.state === 'active' && !current.answer;
-    if (awaiting || revision !== current.revision || (current.seen_revision ?? 0) >= revision) return current;
+    if (current.telegram_only || awaiting || revision !== current.revision || (current.seen_revision ?? 0) >= revision) return current;
     // Seeing an update or alert reads its notification too (that status's own rows, by event ID), so the
     // Notifications screen and unread totals follow the feed. A question is resolved by its answer or end instead.
     const seen = withEvents({ ...current, seen_revision: revision, seen_notified: revision }, seenResolves(current, revision));
@@ -514,8 +579,8 @@ export class MessengerStatusStore {
 
 /** An open question the Owner has not answered yet. */
 export const statusAwaitsOwner = (status: StatusRecord) => status.kind === 'question' && status.state === 'active' && !status.answer;
-/** An open question stays unseen until it is answered or ends; anything else is seen once its revision was displayed. */
-export const statusSeen = (status: StatusRecord) => !statusAwaitsOwner(status) && (status.seen_revision ?? 0) >= status.revision;
+/** An open question stays unseen until it is answered or ends; Telegram notifications count as seen for all other items. */
+export const statusSeen = (status: StatusRecord) => !statusAwaitsOwner(status) && (status.telegram_only === true || (status.seen_revision ?? 0) >= status.revision);
 
 export interface FeedItem {
   source: 'messenger';
@@ -535,14 +600,14 @@ export interface FeedItem {
   updated_at: string;
 }
 export const FEED_PAGE_MAX = 200;
-export type FeedScope = { kind: 'global' } | { kind: 'agent'; identityCid: string };
+export type FeedScope = { kind: 'global' } | { kind: 'agent'; author: string };
 
 export function feedScope(query: { scope?: unknown; agent?: unknown }): FeedScope {
   const scope = query.scope ?? (query.agent === undefined ? 'global' : 'agent');
   if (scope === 'global' && query.agent === undefined) return { kind: 'global' };
-  if (scope === 'agent' && typeof query.agent === 'string') return { kind: 'agent', identityCid: canonicalCid(query.agent) };
+  if (scope === 'agent' && typeof query.agent === 'string') return { kind: 'agent', author: canonicalAuthor(query.agent) };
   // External agents have no mission: a mission scope has no Messenger items, and is refused rather than emptied.
-  throw new StatusError('invalid_request', 'scope must be global, or agent with an agent CID');
+  throw new StatusError('invalid_request', 'scope must be global, or agent with an agent address');
 }
 
 export function feedItem(status: StatusRecord): FeedItem {
@@ -570,7 +635,7 @@ export function publicStatus(status: StatusRecord) {
 export function listFeed(store: MessengerStatusStore, scope: FeedScope, options: { after?: string; limit?: number; eligible?: boolean } = {}) {
   const limit = options.limit ?? 100;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > FEED_PAGE_MAX) throw new StatusError('invalid_request', `limit must be 1-${FEED_PAGE_MAX}`);
-  const scoped = store.list().filter(status => scope.kind === 'global' || status.author.identity_cid === scope.identityCid).map(feedItem)
+  const scoped = store.list().filter(status => scope.kind === 'global' || status.author.address === scope.author).map(feedItem)
     .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.status_id.localeCompare(b.status_id));
   let from = 0;
   if (options.after !== undefined) {

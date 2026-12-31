@@ -48,7 +48,7 @@ const ROOM_KIND_PREFIX = 'room_';
 /** Prefix used by the server-announced contact identity (cowork 0.4.x). */
 export const ROOM_IDENTITY_PREFIX = 'ours-cowork-room:';
 /** Prefix currently announced by named Cowork room contacts. */
-export const NAMED_ROOM_IDENTITY_PREFIX = 'ours-cowork:';
+export const NAMED_ROOM_IDENTITY_PREFIX = 'cowork:';
 /** Prefix emitted by ours-cowork >= 0.5.1 room identities (ULID-based). */
 export const CURRENT_ROOM_IDENTITY_PREFIX = 'ours-cowork-';
 /** Exact prefix emitted by ours-cowork <= 0.3.3 room identities. */

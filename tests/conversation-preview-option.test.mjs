@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
+import { aid } from './fixtures/agents.mjs';
 import { createServer } from 'node:http';
 import { serveApi } from '../src/api.ts';
 
-// Use colliding CID-shaped aliases: preview omission must never change resolution.
+// Preview omission must never change which contact is read.
 const a = 'A'.repeat(64), b = 'B'.repeat(64);
 const calls = [];
 let failure;
@@ -12,7 +13,7 @@ const client = {
   async listContacts() {
     calls.push(['contacts']);
     if (failure === 'contacts') throw new Error('fixture resolver failure');
-    return { contacts: [{ container_id: a, name: b }, { container_id: b, name: 'realB' }] };
+    return { contacts: [{ principalCid: a, introducedAs: 'alice', agentId: aid('alice'), name: 'Bob', address: `${aid('alice')}@${a}`, type: 'human' }, { principalCid: b, introducedAs: 'bob', agentId: aid('bob'), name: 'realB', address: `${aid('bob')}@${b}`, type: 'human' }] };
   },
   async listHistory(query) {
     calls.push(['history', query]);
@@ -28,7 +29,7 @@ const client = {
 const deps = { runtime: { client }, config: {} };
 const server = createServer((req, res) => void serveApi(req, res, deps));
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-const base = `http://127.0.0.1:${server.address().port}/api/conversations/${b}/page`;
+const base = `http://127.0.0.1:${server.address().port}/api/conversations/${encodeURIComponent(`${aid('alice')}@${a}`)}/page`;
 async function read(query) {
   calls.length = 0;
   const response = await fetch(base + query);
@@ -41,29 +42,29 @@ try {
   assert.equal(baseline.value.nextBefore,'70');
   assert.equal(baseline.value.preview, 'latest');
   assert.deepEqual(calls, [['contacts'],
-    ['history', { peer_cid: a, before_seq: 100, limit: 50 }],
-    ['summary', { peer_cid: a }], ['history', { peer_cid: a, limit: 1 }]]);
+    ['history', { peer_cid: a, peer_agent_id: aid('alice'), before_seq: 100, limit: 50 }],
+    ['summary', { peer_cid: a, peer_agent_id: aid('alice') }], ['history', { peer_cid: a, peer_agent_id: aid('alice'), limit: 1 }]]);
   const omitted = await read('?limit=50&before=100&preview=none');
   assert.equal(omitted.status, 200);
   assert.deepEqual(omitted.value, { ...baseline.value, preview: '' },
     'passive page rows, whole-dialog counts, receipts and cursor remain unchanged');
   assert.deepEqual(calls, [['contacts'],
-    ['history', { peer_cid: a, before_seq: 100, limit: 50 }], ['summary', { peer_cid: a }]],
-    'only the extra newest-row read disappears; the legacy alias still resolves A');
+    ['history', { peer_cid: a, peer_agent_id: aid('alice'), before_seq: 100, limit: 50 }], ['summary', { peer_cid: a, peer_agent_id: aid('alice') }]],
+    'only the extra newest-row read disappears; the address still selects A');
   const initial = await read('?limit=50&preview=none');
   assert.equal(initial.status, 200);
   assert.equal(initial.value.preview, '');
   assert.equal(initial.value.messages[0].text, 'latest');
   assert.equal(calls.filter(call => call[0] === 'history').length, 1);
   calls.length = 0;
-  const strictResponse = await fetch(`http://127.0.0.1:${server.address().port}/api/peers/${b}/page?before=100&preview=none`);
+  const strictResponse = await fetch(`http://127.0.0.1:${server.address().port}/api/peers/${b}/${aid('bob')}/page?before=100&preview=none`);
   assert.equal(strictResponse.status,200);
   const strictPage = await strictResponse.json();
-  assert.deepEqual(strictPage.peer,{kind:'cid',cid:b});
-  assert.equal(strictPage.oldestSequence,80,'strict canonical CID page exposes actual lower sequence too');
+  assert.deepEqual(strictPage.peer,{kind:'address',cid:b,agentId:aid('bob')});
+  assert.equal(strictPage.oldestSequence,80,'strict address page exposes actual lower sequence too');
   assert.equal(strictPage.nextBefore,'70','continuation and lower bound are distinct metadata');
-  assert.deepEqual(calls,[['history',{peer_cid:b,before_seq:100,limit:50}],['summary',{peer_cid:b}]],
-    'canonical CID projection does not resolve the colliding legacy alias');
+  assert.deepEqual(calls,[['history',{peer_cid:b,peer_agent_id: aid('bob'),before_seq:100,limit:50}],['summary',{peer_cid:b,peer_agent_id: aid('bob')}]],
+    'address projection does not consult the display-name directory');
   for (const query of ['?preview=', '?preview=false', '?preview=NONE', '?preview=none&preview=none', '?preview=none&preview=']) {
     assert.equal((await read(query)).status, 400, query);
     assert.deepEqual(calls, [], 'invalid opt-in is rejected before SDK work');

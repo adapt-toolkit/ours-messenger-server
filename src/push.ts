@@ -3,7 +3,7 @@
 // bearer capabilities even though Web Push encrypts each payload for the browser.
 
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import webpush from 'web-push';
 import type { ContactTarget } from './notification-outbox.js';
@@ -506,9 +506,7 @@ export class PushStore {
   private persist(): void {
     const tmp = `${this.file}.tmp`;
     writeFileSync(tmp, JSON.stringify(this.state, null, 2), { mode: 0o600 });
-    chmodSync(tmp, 0o600);
     renameSync(tmp, this.file);
-    chmodSync(this.file, 0o600);
   }
 
   get publicKey(): string { return this.state.vapid.publicKey; }

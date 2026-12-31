@@ -102,7 +102,7 @@ try {
       run.messages.some((message) => message.type === 'ready') ? true : undefined, 5_000);
     const readyHealth = await request(port, '/api/healthz');
     assert.equal(readyHealth?.status, 200);
-    assert.equal(readyHealth?.json.identityCid, 'CID-STABLE');
+    assert.equal(readyHealth?.json.identityCid, 'A'.repeat(64));
     assert.equal((await request(port, '/api/identity'))?.status, 200, 'full REST API becomes available atomically');
 
     run.child.send('close');

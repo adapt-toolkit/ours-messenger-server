@@ -69,6 +69,12 @@ t.ok(help.out.includes('OURS_MESSENGER_IDENTITY'), 'and the usage names the one 
 t.ok(help.out.includes('shared ours daemon'), 'and documents the shared-daemon lifecycle');
 t.ok(!help.out.includes(' init ') && !help.out.includes(' migrate '), 'and exposes no identity provisioning commands');
 
+
+const capabilities = await run(['capabilities']);
+t.eq(capabilities.code, 0, '`capabilities` exits 0 without daemon configuration');
+t.ok(JSON.parse(capabilities.out).capabilities.includes('principal-identities-v1'),
+  'release discovery advertises the Principal identities contract');
+
 // A missing identity must be a clean, named error — not a stack trace, and not a
 // silent default. This is the second most common first-run experience after --help.
 const noIdentity = await run(['serve'], { OURS_MESSENGER_STATE_DIR: join(ROOT, '.tmp-smoke-state') });

@@ -6,14 +6,15 @@ const port = Number(process.env.TEST_PORT);
 const mode = process.env.TEST_BOOT_MODE ?? 'ready';
 assert.ok(stateDir && Number.isInteger(port) && port > 0, 'startup fixture requires state and port');
 
+const ID = '1'.repeat(32), CID = 'A'.repeat(64);
 let releaseBoot;
 const bootGate = new Promise((resolve) => { releaseBoot = resolve; });
 let leaseReleased = false;
 let runtimeClosed = false;
 
 const client = {
-  async chooseIdentity() { return { cid: 'CID-STABLE' }; },
-  async currentIdentity() { return { name: 'Human', cid: 'CID-STABLE', bio: 'fixture' }; },
+  async chooseIdentity() { return { id: ID, name: 'Human', principalCid: CID, address: `${ID}@${CID}` }; },
+  async currentIdentity() { return { id: ID, name: 'Human', principalCid: CID, address: `${ID}@${CID}`, bio: 'fixture' }; },
   async version() { return { version: 'fixture', compat: 3, stateDir: '/operator/daemon' }; },
   async listIncomingMessages() { return []; },
   async listIncomingFiles() { return []; },
